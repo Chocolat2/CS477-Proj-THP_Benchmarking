@@ -13,6 +13,11 @@
 extern size_t THP_DENSITY_THRESHOLD_PAGES;
 extern size_t THP_RUN_THRESHOLD_PAGES;
 extern size_t THP_COLLAPSE_RETRIES;
+// selective_reclaim only: sampling epoch length, idle epochs before MADV_PAGEOUT,
+// and the number of all-zero subpages (>=) that makes a promoted region shrink.
+extern size_t THP_RECLAIM_INTERVAL_MS;
+extern size_t THP_RECLAIM_COLD_EPOCHS;
+extern size_t THP_RECLAIM_ZERO_THRESHOLD_PAGES;
 // [CONFIGURATION] ENDs ==================
 
 // [STATISTICS] ==========================
@@ -28,6 +33,18 @@ struct thp_handler_stats
     size_t promoted_regions;
     size_t failed_regions; // includes MADV_HUGEPAGE advice failures
     uint64_t collapse_ns; // time inside MADV_COLLAPSE, including failed attempts
+    // selective_reclaim counters (zero for plain selective)
+    size_t reclaim_epochs;     // completed sampling epochs
+    size_t sampling_faults;    // SIGSEGV hits that marked a sampled region hot
+    size_t shrink_waits;       // writers that waited for a zero-subpage shrink
+    size_t zero_scans;         // promoted regions scanned for all-zero subpages
+    size_t shrunk_regions;     // regions whose zero subpages were released
+    size_t shrunk_pages;       // all-zero subpages released (MADV_DONTNEED)
+    size_t demoted_regions;    // demotions: cold regions paged out (MADV_PAGEOUT), counted per event
+    size_t repromoted_regions; // demoted regions collapsed again after THP_RECLAIM_COLD_EPOCHS hot epochs
+    size_t skipped_epochs;     // epochs skipped because promotion collapses were pending
+    size_t reclaim_failures;   // failed madvise calls in shrink/demote
+    uint64_t reclaim_ns;       // time spent by the reclaim thread doing work (excludes sleeps)
     int runtime_errno; // nonzero means tracking failed; discard experiment results
 };
 
@@ -36,7 +53,12 @@ struct thp_handler;
 
 // [PUBLIC API] ==========================
 // Pass a newly registered, untouched container. Output must initially be NULL.
-// Requires THP_POLICY_SELECTIVE; other policies return -1/ENOTSUP.
+// Requires a selective policy; other policies return -1/ENOTSUP.
+// THP_POLICY_SELECTIVE_RECLAIM also starts a reclaim thread and installs a process-wide
+// SIGSEGV handler (chained to the previous one) used for access sampling. Only one
+// reclaim handler may be active per process (EBUSY otherwise). While it runs, kernel
+// accesses to the arena on behalf of the process (read/write syscalls on arena buffers)
+// may fail with EFAULT during a sampling epoch; the evaluation workloads do not do this.
 // Thresholds are base-page counts, combined with OR. Retries follow EAGAIN only.
 // No JSON/configuration loading or global sysctl changes occur in either module.
 int thp_handler_start(struct thp_handler ** output, struct thp_container * container);

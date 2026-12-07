@@ -28,7 +28,20 @@ enum thp_policy_mode
     THP_POLICY_DISABLED,   // ordinary base-page faults, MADV_NOHUGEPAGE throughout
     THP_POLICY_ALWAYS,     // MADV_HUGEPAGE before first touch, ordinary kernel faults
     THP_POLICY_KHUGEPAGED, // base-page population, then explicitly enable MADV_HUGEPAGE (afterward promotion)
-    THP_POLICY_SELECTIVE   // userfaultfd tracking and handler-driven promotion (the promoted mode)
+    THP_POLICY_SELECTIVE,  // userfaultfd tracking and handler-driven promotion (the promoted mode)
+    THP_POLICY_SELECTIVE_RECLAIM // selective, plus access sampling that shrinks zero subpages and pages out cold regions
+};
+
+// Both selective variants share userfaultfd registration and tracking metadata.
+# define THP_POLICY_TRACKED(policy) ((policy) == THP_POLICY_SELECTIVE || (policy) == THP_POLICY_SELECTIVE_RECLAIM)
+
+// Access-sampling guard of a promoted region (selective_reclaim only).
+// Read and written with __atomic builtins because the SIGSEGV handler cannot take the mutex.
+enum thp_region_guard
+{
+    THP_GUARD_NONE = 0,  // PROT_READ|PROT_WRITE, no sampling
+    THP_GUARD_SAMPLING,  // PROT_NONE: the first access marks the region hot and restores access
+    THP_GUARD_SHRINKING  // PROT_READ: writers wait while all-zero subpages are released
 };
 
 // State transitions are protected by the container mutex (C99)
@@ -41,7 +54,9 @@ enum thp_region_state
     THP_QUEUED_FOR_COLLAPSE,
     THP_COLLAPSING,
     THP_PROMOTED,
-    THP_COLLAPSE_FAILED
+    THP_COLLAPSE_FAILED,
+    THP_SHRUNK,  // selective_reclaim: zero subpages released, remaining pages stay as base pages
+    THP_DEMOTED  // selective_reclaim: cold region paged out with MADV_PAGEOUT; re-promoted when hot again
 };
 
 // Selective-only metadata, stored outside the registered mapping.
@@ -57,6 +72,15 @@ struct thp_region
     uint64_t collapse_ns;
     int collapse_result; // final madvise return value, or -1 for advice failure
     int collapse_errno; // zero on success; errno of the last failed operation
+    // selective_reclaim only (see thp_handler.c). guard/inflight are accessed atomically.
+    int guard;               // enum thp_region_guard
+    int inflight;            // SIGSEGV handlers currently between a guard check and their mprotect
+    int sampled;             // reclaim thread only: an epoch was opened on this region and not yet closed
+    size_t idle_epochs;      // consecutive sampling epochs without an access
+    size_t hot_epochs;       // consecutive sampled epochs with an access while demoted
+    size_t scan_age;         // epochs since the last zero-subpage scan
+    size_t shrunk_pages;     // all-zero subpages released by MADV_DONTNEED
+    int reclaim_errno;       // errno of a failed reclaim action, 0 otherwise
 };
 
 // Module-owned fields: callers may access base/length, but must not modify fields.
@@ -76,7 +100,7 @@ struct thp_container
 };
 
 // [PUBLIC API] ==========================
-// Allocate private anonymous memory; register only for THP_POLICY_SELECTIVE.
+// Allocate private anonymous memory; register only for the selective policies.
 // Output must initially be NULL (i.e. struct thp_container * container = NULL;) used to receive the new pointer on success
 // Geometry comes from the configuration globals.
 // region count is the number of THP_REGION_BYTES to allocate

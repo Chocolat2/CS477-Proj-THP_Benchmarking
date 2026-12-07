@@ -27,9 +27,12 @@ from scripts.commons import load_config, log, project_path, project_root
 
 # [CONFIGURATION] =======================
 test_names = ("correctness", "matrix", "chase", "hash", "allocation")
-policy_names = ("disabled", "always", "khugepaged", "selective")
+# Order must match enum thp_policy_mode in src/thp_container.h (the C reports the index).
+policy_names = ("disabled", "always", "khugepaged", "selective", "selective_reclaim")
+default_policies = ("disabled", "always", "khugepaged", "selective")
 defrag_schemes_names = ("always", "defer", "defer+madvise", "madvise", "never")
-pattern_names = ("dense", "sparse", "random", "phase")
+pattern_names = ("dense", "sparse", "random", "phase", "partial")
+default_patterns = ("dense", "sparse", "random", "phase")
 metric_names = ("active_total_ns", "total_ns", "cold_ns", "steady_ns", "rss_kib", "anon_huge_kib", "collapse_ns")
 # [CONFIGURATION] ENDs ==================
 
@@ -133,9 +136,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description = __doc__)
     parser.add_argument("--binary", action = "append", default = [], metavar = "TEST=PATH")
     parser.add_argument("--test", nargs = "+", choices = test_names)
-    parser.add_argument("--policy", nargs = "+", choices = policy_names, default = list(policy_names))
+    parser.add_argument("--policy", nargs = "+", choices = policy_names, default = list(default_policies))
     parser.add_argument("--defrag_schemes", nargs = "+", choices = defrag_schemes_names, default = list(defrag_schemes_names))
-    parser.add_argument("--pattern", nargs = "+", choices = pattern_names, default = list(pattern_names))
+    parser.add_argument("--pattern", nargs = "+", choices = pattern_names, default = list(default_patterns))
     parser.add_argument("--use_zero_page", type = int, nargs = "+", choices = (0, 1), default = list((1, 0)))
     parser.add_argument("--shrink_underused", type = int, nargs = "+", choices = (0, 1), default = list((1, 0)))
     parser.add_argument("--allocator", nargs = "+", choices = ("glibc", "tcmalloc"), default = ["glibc", "tcmalloc"])
@@ -148,6 +151,8 @@ def main() -> int:
     parser.add_argument("--repetitions", type = int, default = defaults.get("repetitions", 1))
     parser.add_argument("--cpu", type = int, help = "Pin each C process and its threads to an allowed CPU")
     parser.add_argument("--wait-ms", type = int, default = defaults.get("wait_ms", 0))
+    parser.add_argument("--min-steady-ms", type = int, default = 0,
+                        help = "Repeat the steady phase until it lasts at least this long (time-based policies)")
     parser.add_argument("--seed", type = int, default = defaults.get("seed", 477))
     parser.add_argument("--timeout", type = float, default = defaults.get("timeout_seconds", 120))
     parser.add_argument("--results", type = Path, default = project_path(defaults.get("results_path", "./results")))
@@ -227,7 +232,9 @@ def main() -> int:
         if args.environment == "managed":
             log("evaluation", "WARN", "Managed run changes host THP settings temporarily; other applications are affected")
             # Sudo authenticates on the terminal; the pipe carries only fixed setting requests.
-            subprocess.run(["sudo", "-v"], check = True)
+            # NOPASSWD hosts may still refuse `sudo -v` (verifypw=all); probe non-interactively first.
+            if subprocess.run(["sudo", "-n", "true"], capture_output = True).returncode != 0:
+                subprocess.run(["sudo", "-v"], check = True)
             # Keep the terminal session so sudo can reuse its session-scoped credentials.
             # A separate process group still isolates the supervisor from foreground Ctrl-C;
             # the driver kills its workload before closing the restoration lease.
@@ -261,6 +268,8 @@ def main() -> int:
                        "--regions", str(args.regions),
                        "--iterations", str(args.iterations), "--threads", str(args.threads),
                        "--wait-ms", str(args.wait_ms), "--seed", str(args.seed + repetition)]
+            if args.min_steady_ms:
+                command += ["--min-steady-ms", str(args.min_steady_ms)]
             sample["command"] = command
             environment = os.environ.copy()
             environment.pop("LD_PRELOAD", None)

@@ -49,13 +49,18 @@ int load_sys_policy(struct sys_config * policy)
     const char * const policy_keys[] =
     {
         "base_page_bytes", "region_bytes", "density_threshold_pages",
-        "run_threshold_pages", "collapse_retries"
+        "run_threshold_pages", "collapse_retries",
+        // Optional reclaim keys (selective_reclaim policy); defaults apply when absent.
+        "reclaim_interval_ms", "reclaim_cold_epochs", "reclaim_zero_threshold_pages"
     };
-    struct sys_config parsed;
+    const size_t required_keys = 5;
+    struct sys_config parsed = { .reclaim_interval_ms = 100, .reclaim_cold_epochs = 10,
+                                 .reclaim_zero_threshold_pages = 256 };
     size_t * fields[] =
     {
         &parsed.base_page_bytes, &parsed.region_bytes, &parsed.density_threshold_pages,
-        &parsed.run_threshold_pages, &parsed.collapse_retries
+        &parsed.run_threshold_pages, &parsed.collapse_retries,
+        &parsed.reclaim_interval_ms, &parsed.reclaim_cold_epochs, &parsed.reclaim_zero_threshold_pages
     };
     // An explicit stack merges nested objects without a recursive helper function.
     struct merge_frame
@@ -235,6 +240,8 @@ int load_sys_policy(struct sys_config * policy)
     for (index = 0; failure == 0 && index < sizeof(policy_keys) / sizeof(policy_keys[0]); ++index)
     {
         node = cjson_object_value(section, policy_keys[index], NULL);
+        if (node == NULL && index >= required_keys)
+            continue;
         if (!cjson_is_integer(node))
             failure = EINVAL;
         else

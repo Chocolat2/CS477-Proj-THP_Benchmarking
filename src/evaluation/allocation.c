@@ -89,7 +89,7 @@ int main(int argc, char * argv[])
         commons_log("allocation", LOG_LEVEL_ERROR, strerror(errno));
         return EXIT_FAILURE;
     }
-    if (options.policy == THP_POLICY_SELECTIVE || options.policy == THP_POLICY_KHUGEPAGED ||
+    if (THP_POLICY_TRACKED(options.policy) || options.policy == THP_POLICY_KHUGEPAGED ||
         _allocator() != 0)
     {
         commons_log("allocation", LOG_LEVEL_ERROR,

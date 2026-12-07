@@ -56,11 +56,15 @@ struct sys_config
     size_t density_threshold_pages; // the number of pages that must be allocated to consider a region dense
     size_t run_threshold_pages; // the number of pages that must be allocated to consider a region a run
     size_t collapse_retries; // the number of times to retry collapsing a region before giving up
+    size_t reclaim_interval_ms; // selective_reclaim: access-sampling epoch length (optional, default 100)
+    size_t reclaim_cold_epochs; // selective_reclaim: idle epochs before a promoted region is paged out (optional, default 10)
+    size_t reclaim_zero_threshold_pages; // selective_reclaim: zero subpages that trigger a shrink (optional, default 256)
 };
 
 // Read general configuration from JSON; retain the existing loader name.
 // Merge existing project_config files in order; local values override defaults.
-// Missing files are skipped; all five policy keys must exist after merging.
+// Missing files are skipped; the five core policy keys must exist after merging;
+// the three reclaim_* keys are optional and default to 100 / 10 / 256.
 // This only fills the struct; callers assign module globals before starting work.
 // Return 0 on success, -1 with errno on file/JSON/type errors; output is unchanged.
 int load_sys_policy(struct sys_config * config);

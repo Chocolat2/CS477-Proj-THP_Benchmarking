@@ -18,6 +18,7 @@
 static int _number(const char * text, uint64_t * value);
 static int _pages(struct evaluation_context * context);
 static int _arena_memory(struct thp_container * container, size_t * rss, size_t * huge);
+static size_t _swap_kib(void);
 static int _report(struct evaluation_context * context, const char * name,
                    uint64_t setup, uint64_t cold, uint64_t wait, uint64_t steady,
                    uint64_t drain, uint64_t total, size_t cold_rss, size_t cold_huge,
@@ -69,6 +70,8 @@ int evaluation_options(int argc, char * argv[], struct evaluation_options * opti
                 options->policy = THP_POLICY_ALWAYS;
             else if (strcmp(argv[index + 1], "khugepaged") == 0)
                 options->policy = THP_POLICY_KHUGEPAGED;
+            else if (strcmp(argv[index + 1], "selective_reclaim") == 0)
+                options->policy = THP_POLICY_SELECTIVE_RECLAIM;
             else if (strcmp(argv[index + 1], "selective") != 0)
             {
                 errno = EINVAL;
@@ -90,6 +93,8 @@ int evaluation_options(int argc, char * argv[], struct evaluation_options * opti
                 options->threads = (size_t)value;
             else if (strcmp(argv[index], "--wait-ms") == 0)
                 options->wait_ms = (size_t)value;
+            else if (strcmp(argv[index], "--min-steady-ms") == 0)
+                options->min_steady_ms = (size_t)value;
             else if (strcmp(argv[index], "--seed") == 0)
                 options->seed = value;
             else
@@ -102,7 +107,8 @@ int evaluation_options(int argc, char * argv[], struct evaluation_options * opti
     if (options->results == NULL || options->regions == 0 || options->iterations == 0 ||
         options->threads == 0 || options->wait_ms > UINT_MAX ||
         (strcmp(options->pattern, "dense") != 0 && strcmp(options->pattern, "sparse") != 0 &&
-         strcmp(options->pattern, "random") != 0 && strcmp(options->pattern, "phase") != 0))
+         strcmp(options->pattern, "random") != 0 && strcmp(options->pattern, "phase") != 0 &&
+         strcmp(options->pattern, "partial") != 0) || options->min_steady_ms > UINT_MAX)
     {
         errno = EINVAL;
         return -1;
@@ -115,6 +121,9 @@ int evaluation_options(int argc, char * argv[], struct evaluation_options * opti
     THP_DENSITY_THRESHOLD_PAGES = config.density_threshold_pages;
     THP_RUN_THRESHOLD_PAGES = config.run_threshold_pages;
     THP_COLLAPSE_RETRIES = config.collapse_retries;
+    THP_RECLAIM_INTERVAL_MS = config.reclaim_interval_ms;
+    THP_RECLAIM_COLD_EPOCHS = config.reclaim_cold_epochs;
+    THP_RECLAIM_ZERO_THRESHOLD_PAGES = config.reclaim_zero_threshold_pages;
     if (THP_BASE_PAGE_BYTES < sizeof(uint64_t) || THP_REGION_BYTES < THP_BASE_PAGE_BYTES ||
         THP_REGION_BYTES % THP_BASE_PAGE_BYTES != 0 ||
         options->regions > SIZE_MAX / THP_REGION_BYTES)
@@ -159,8 +168,12 @@ static int _pages(struct evaluation_context * context)
     size_t swap_index;
     size_t temporary;
     int sparse = strcmp(context->options.pattern, "sparse") == 0;
+    // Partial touches the first half of every region: a run-threshold promotion that leaves
+    // half of each huge page zero-filled (the zero-subpage reclaim case).
+    int partial = strcmp(context->options.pattern, "partial") == 0;
+    size_t half = pages_per_region / 2 > 0 ? pages_per_region / 2 : 1;
 
-    context->page_count = context->options.regions * (sparse ? selected : pages_per_region);
+    context->page_count = context->options.regions * (sparse ? selected : partial ? half : pages_per_region);
     if (context->page_count > SIZE_MAX / sizeof(*context->pages))
     {
         errno = EOVERFLOW;
@@ -171,7 +184,8 @@ static int _pages(struct evaluation_context * context)
         return -1;
     for (index = 0; index < context->page_count; ++index)
         context->pages[index] = sparse ? (index / selected) * pages_per_region +
-                               (index % selected) * (pages_per_region / selected) : index;
+                               (index % selected) * (pages_per_region / selected) :
+                               partial ? (index / half) * pages_per_region + index % half : index;
     // Phase initialises densely, then reuses only a small prefix: a false-positive case.
     context->reuse_count = strcmp(context->options.pattern, "phase") == 0 ?
                            selected : context->page_count;
@@ -218,6 +232,22 @@ int evaluation_memory(size_t * rss_kib, size_t * huge_kib)
         return -1;
     }
     return 0;
+}
+
+// Swapped-out anonymous memory of this process (VmSwap), 0 if unavailable.
+static size_t _swap_kib(void)
+{
+    FILE * stream = fopen("/proc/self/status", "r");
+    char line[256];
+    size_t value = 0;
+
+    if (stream == NULL)
+        return 0;
+    while (fgets(line, sizeof(line), stream) != NULL)
+        if (sscanf(line, "VmSwap: %zu kB", &value) == 1)
+            break;
+    fclose(stream);
+    return value;
 }
 
 // Only whole VMAs contained within the arena can be attributed without guessing.
@@ -366,7 +396,15 @@ static int _report(struct evaluation_context * context, const char * name,
                 ",\"time_enabled\":%" PRIu64 ",\"time_running\":%" PRIu64 "}",
                 index == 0 ? "" : ",", index == 0 ? "dTLB-loads" : "dTLB-load-misses",
                 counters[index].error, counters[index].values[0], counters[index].values[1], counters[index].values[2]);
-    fprintf(stream, "],\n\"fault_events\":%zu,\"distinct_pages\":%zu,\"stale_events\":%zu,"
+    fprintf(stream, "],\n\"swap_kib\":%zu,\"min_steady_ms\":%zu,\"reclaim_epochs\":%zu,\"sampling_faults\":%zu,"
+            "\"shrink_waits\":%zu,\"zero_scans\":%zu,\"shrunk_regions\":%zu,\"shrunk_pages\":%zu,"
+            "\"demoted_regions\":%zu,\"repromoted_regions\":%zu,\"skipped_epochs\":%zu,\"reclaim_failures\":%zu,"
+            "\"reclaim_ns\":%" PRIu64 ",\n",
+            _swap_kib(), context->options.min_steady_ms, stats.reclaim_epochs, stats.sampling_faults,
+            stats.shrink_waits, stats.zero_scans, stats.shrunk_regions, stats.shrunk_pages,
+            stats.demoted_regions, stats.repromoted_regions, stats.skipped_epochs, stats.reclaim_failures,
+            stats.reclaim_ns);
+    fprintf(stream, "\"fault_events\":%zu,\"distinct_pages\":%zu,\"stale_events\":%zu,"
             "\"collapse_attempts\":%zu,\"collapse_failures\":%zu,\"collapse_ns\":%" PRIu64
             ",\"promoted_regions\":%zu,\"failed_regions\":%zu,\"runtime_errno\":%d,\"region_stats\":[",
             stats.fault_events, stats.distinct_pages, stats.stale_events, stats.collapse_attempts,
@@ -381,9 +419,11 @@ static int _report(struct evaluation_context * context, const char * name,
         }
         fprintf(stream, "%s{\"index\":%zu,\"touched_count\":%zu,\"max_contiguous_run\":%zu,"
                 "\"state\":%d,\"collapse_attempts\":%zu,\"collapse_ns\":%" PRIu64
-                ",\"collapse_result\":%d,\"collapse_errno\":%d}", index == 0 ? "" : ",", index,
+                ",\"collapse_result\":%d,\"collapse_errno\":%d,\"idle_epochs\":%zu,\"shrunk_pages\":%zu,"
+                "\"hot_epochs\":%zu,\"reclaim_errno\":%d}", index == 0 ? "" : ",", index,
                 region.touched_count, region.max_contiguous_run, region.state, region.collapse_attempts,
-                region.collapse_ns, region.collapse_result, region.collapse_errno);
+                region.collapse_ns, region.collapse_result, region.collapse_errno, region.idle_epochs,
+                region.shrunk_pages, region.hot_epochs, region.reclaim_errno);
         thp_container_region_destroy(&region);
     }
     fprintf(stream, "],\"complete\":true}\n");
@@ -434,7 +474,7 @@ int evaluation_main(int argc, char * argv[], const struct evaluation_workload * 
     start = evaluation_now();
     if (failure == 0 && thp_container_create(&context.container, context.options.regions, context.options.policy) != 0)
         failure = errno;
-    if (failure == 0 && context.options.policy == THP_POLICY_SELECTIVE &&
+    if (failure == 0 && THP_POLICY_TRACKED(context.options.policy) &&
         thp_handler_start(&context.handler, context.container) != 0)
         failure = errno;
     if (failure == 0 && _pages(&context) != 0)
@@ -462,8 +502,13 @@ int evaluation_main(int argc, char * argv[], const struct evaluation_workload * 
         evaluation_counter_start(&counters[index]);
     stamp = evaluation_now();
     // [RUN WORKLOAD] ===============================
-    if (failure == 0 && workload->run(&context) != 0)
-        failure = errno;
+    // With --min-steady-ms the pass repeats so time-based policies (reclaim) see a running workload.
+    do
+    {
+        if (failure == 0 && workload->run(&context) != 0)
+            failure = errno;
+    }
+    while (failure == 0 && evaluation_now() - stamp < (uint64_t)context.options.min_steady_ms * UINT64_C(1000000));
     // [RUN WORKLOAD] ENDs ==========================
     steady = evaluation_now() - stamp;
     for (index = 0; index < 2; ++index)

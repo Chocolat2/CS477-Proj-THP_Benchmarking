@@ -6,7 +6,10 @@
 # include <errno.h>
 # include <linux/userfaultfd.h>
 # include <poll.h>
+# include <sched.h>
+# include <signal.h>
 # include <stdlib.h>
+# include <string.h>
 # include <sys/eventfd.h>
 # include <sys/ioctl.h>
 # include <sys/mman.h>
@@ -17,11 +20,20 @@
 # ifndef MADV_COLLAPSE
 # define MADV_COLLAPSE 25
 # endif
+// Proactive reclaim of a range (Linux 5.4); needs swap to free anonymous memory.
+# ifndef MADV_PAGEOUT
+# define MADV_PAGEOUT 21
+# endif
 
 // [CONFIGURATION] =======================
 size_t THP_DENSITY_THRESHOLD_PAGES = 384;
 size_t THP_RUN_THRESHOLD_PAGES = 256;
 size_t THP_COLLAPSE_RETRIES = 3;
+size_t THP_RECLAIM_INTERVAL_MS = 100;
+size_t THP_RECLAIM_COLD_EPOCHS = 10;
+size_t THP_RECLAIM_ZERO_THRESHOLD_PAGES = 256;
+// Promoted regions are rescanned for all-zero subpages every this many epochs.
+# define THP_RECLAIM_ZERO_SCAN_PERIOD 10
 // [CONFIGURATION] ENDs ==================
 
 // [INTERNAL STATE] ======================
@@ -42,14 +54,37 @@ struct thp_handler
     int promotion_started;       /* [promotion_thread] if is running */
     int worker_stop;             /* [promotion_thread] stop signal */
     int stopped;                 /* overall handler running status */
+    pthread_t reclaim_thread;    /* selective_reclaim: access sampling, zero shrink, cold demotion */
+    pthread_cond_t reclaim_wake; /* [reclaim_thread] CLOCK_MONOTONIC timed epochs, signalled on stop */
+    int reclaim_cond_ready;      /* reclaim_wake initialised */
+    int reclaim_started;         /* [reclaim_thread] if is running */
+    int reclaim_stop;            /* [reclaim_thread] stop signal (container mutex) */
+    int signal_installed;        /* SIGSEGV sampling handler installed by this handler */
+    int collapsing;              /* promotion thread is inside MADV_HUGEPAGE/MADV_COLLAPSE (container mutex) */
+    int reclaim_busy;            /* reclaim pass in progress: promotion waits, avoiding VMA churn during collapse */
+    pthread_cond_t reclaim_idle; /* signalled when a reclaim pass ends */
     struct thp_handler_stats stats;
 };
+
+// [SAMPLING STATE] ======================
+// The SIGSEGV handler cannot take locks, so it reaches the one sampled container through
+// an atomic pointer and touches only atomic region fields and async-signal-safe syscalls.
+static struct thp_container * _sampled_container = NULL;
+static struct sigaction _previous_segv;
+static size_t _sampling_faults = 0;
+static size_t _shrink_waits = 0;
 
 // [INTERNAL API] (forward declarations) ==
 static uint64_t _elapsed_ns(const struct timespec * start, const struct timespec * end);
 static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * message);
 static void * _fault_main(void * argument);
 static void * _promotion_main(void * argument);
+static void _segv(int signum, siginfo_t * info, void * context);
+static void _wait_inflight(struct thp_region * region);
+static int _sample_begin(struct thp_container * container, size_t index);
+static int _sample_end(struct thp_container * container, size_t index, int * failure);
+static size_t _shrink(struct thp_container * container, size_t index, int * failure);
+static void * _reclaim_main(void * argument);
 
 // CLOCK_MONOTONIC timestamps avoid wall-clock corrections during measurements.
 static uint64_t _elapsed_ns(const struct timespec * start, const struct timespec * end)
@@ -243,10 +278,14 @@ static void * _promotion_main(void * argument)
             pthread_mutex_unlock(&container->mutex);
             break;
         }
+        // mprotect sampling splits VMAs, which makes a concurrent MADV_COLLAPSE fail with EAGAIN.
+        while (handler->reclaim_busy)
+            pthread_cond_wait(&handler->reclaim_idle, &container->mutex);
         index = handler->queue[handler->queue_head];
         ++handler->queue_head;
         region = &container->regions[index];
         region->state = THP_COLLAPSING;
+        handler->collapsing = 1;
         pthread_mutex_unlock(&container->mutex);
 
         // Clearing VM_NOHUGEPAGE is legal only after this region is unregistered.
@@ -287,10 +326,372 @@ static void * _promotion_main(void * argument)
         region->collapse_result = result;
         region->collapse_errno = failure;
         region->state = failure == 0 ? THP_PROMOTED : THP_COLLAPSE_FAILED;
+        handler->collapsing = 0;
         if (failure == 0)
             ++handler->stats.promoted_regions;
         else
             ++handler->stats.failed_regions;
+        pthread_mutex_unlock(&container->mutex);
+    }
+    return NULL;
+}
+
+// [RECLAIM] =============================
+// Access sampling (selective_reclaim). A promoted, PMD-aligned region is set to PROT_NONE
+// for one epoch; mprotect on a whole huge PMD keeps the huge mapping. The first access
+// raises SIGSEGV, the handler wins a CAS on region->guard and restores PROT_READ|WRITE.
+// region->inflight counts handlers between their guard check and their mprotect, so the
+// reclaim thread never changes protection underneath a handler that is about to restore it.
+static void _segv(int signum, siginfo_t * info, void * context)
+{
+    struct thp_container * container = __atomic_load_n(&_sampled_container, __ATOMIC_ACQUIRE);
+    uintptr_t address = (uintptr_t)info->si_addr;
+    struct thp_region * region;
+    unsigned char * start;
+    size_t index;
+    int expected;
+    int saved = errno;
+
+    if (container != NULL && address >= (uintptr_t)container->base &&
+        address - (uintptr_t)container->base < container->length)
+    {
+        index = (address - (uintptr_t)container->base) / container->region_bytes;
+        region = &container->regions[index];
+        start = (unsigned char * )container->base + index * container->region_bytes;
+        __atomic_add_fetch(&region->inflight, 1, __ATOMIC_SEQ_CST);
+        expected = THP_GUARD_SAMPLING;
+        if (__atomic_compare_exchange_n(&region->guard, &expected, THP_GUARD_NONE, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        {
+            // Restoring access must not fail silently: a PROT_NONE region would livelock.
+            if (mprotect(start, container->region_bytes, PROT_READ | PROT_WRITE) != 0)
+                abort();
+            __atomic_add_fetch(&_sampling_faults, 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&region->inflight, 1, __ATOMIC_SEQ_CST);
+        }
+        else
+        {
+            __atomic_sub_fetch(&region->inflight, 1, __ATOMIC_SEQ_CST);
+            if (expected == THP_GUARD_SHRINKING)
+            {
+                // A write during a zero-subpage shrink waits; reads never fault (PROT_READ).
+                __atomic_add_fetch(&_shrink_waits, 1, __ATOMIC_RELAXED);
+                while (__atomic_load_n(&region->guard, __ATOMIC_SEQ_CST) == THP_GUARD_SHRINKING)
+                    sched_yield();
+            }
+            else
+                sched_yield(); // protection change in flight; retry the access
+        }
+        errno = saved;
+        return;
+    }
+    // Not an arena sampling fault: defer to the previous disposition.
+    if ((_previous_segv.sa_flags & SA_SIGINFO) && _previous_segv.sa_sigaction != NULL)
+        _previous_segv.sa_sigaction(signum, info, context);
+    else if (_previous_segv.sa_handler == SIG_DFL || _previous_segv.sa_handler == SIG_IGN)
+    {
+        // Re-executing the faulting instruction now raises the default action.
+        signal(signum, SIG_DFL);
+    }
+    else
+        _previous_segv.sa_handler(signum);
+    errno = saved;
+}
+
+// Wait until no signal handler is between its guard check and its mprotect.
+static void _wait_inflight(struct thp_region * region)
+{
+    while (__atomic_load_n(&region->inflight, __ATOMIC_SEQ_CST) != 0)
+        sched_yield();
+}
+
+// Start one sampling epoch for an unguarded promoted region.
+static int _sample_begin(struct thp_container * container, size_t index)
+{
+    struct thp_region * region = &container->regions[index];
+    unsigned char * start = (unsigned char * )container->base + index * container->region_bytes;
+
+    _wait_inflight(region);
+    // Protect first, publish second: a fault in between sees GUARD_NONE and simply retries.
+    if (mprotect(start, container->region_bytes, PROT_NONE) != 0)
+        return errno;
+    __atomic_store_n(&region->guard, THP_GUARD_SAMPLING, __ATOMIC_SEQ_CST);
+    region->sampled = 1;
+    return 0;
+}
+
+// End an epoch. Returns 1 if the region stayed idle (this thread reclaimed the guard and
+// restored access), 0 if an access already restored it.
+static int _sample_end(struct thp_container * container, size_t index, int * failure)
+{
+    struct thp_region * region = &container->regions[index];
+    unsigned char * start = (unsigned char * )container->base + index * container->region_bytes;
+    int expected = THP_GUARD_SAMPLING;
+
+    if (!__atomic_compare_exchange_n(&region->guard, &expected, THP_GUARD_NONE, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return 0;
+    if (mprotect(start, container->region_bytes, PROT_READ | PROT_WRITE) != 0)
+        *failure = errno;
+    return 1;
+}
+
+// Release the all-zero subpages of a promoted region when at least the threshold are zero.
+// The region is PROT_READ meanwhile, so no write can land between the zero check and the
+// MADV_DONTNEED; a later read of a released page still returns zeroes (private anonymous).
+// Returns the number of released subpages.
+static size_t _shrink(struct thp_container * container, size_t index, int * failure)
+{
+    struct thp_region * region = &container->regions[index];
+    unsigned char * start = (unsigned char * )container->base + index * container->region_bytes;
+    size_t pages = container->region_bytes / container->base_page_bytes;
+    size_t words = container->base_page_bytes / sizeof(uint64_t);
+    size_t zero = 0;
+    size_t released = 0;
+    size_t page;
+    size_t word;
+    size_t run;
+    const uint64_t * values;
+    unsigned char * zero_map;
+    int expected = THP_GUARD_NONE;
+
+    zero_map = calloc(pages, 1);
+    if (zero_map == NULL)
+    {
+        *failure = ENOMEM;
+        return 0;
+    }
+    if (!__atomic_compare_exchange_n(&region->guard, &expected, THP_GUARD_SHRINKING, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    {
+        free(zero_map);
+        return 0;
+    }
+    _wait_inflight(region);
+    if (mprotect(start, container->region_bytes, PROT_READ) != 0)
+    {
+        *failure = errno;
+        __atomic_store_n(&region->guard, THP_GUARD_NONE, __ATOMIC_SEQ_CST);
+        free(zero_map);
+        return 0;
+    }
+    for (page = 0; page < pages; ++page)
+    {
+        values = (const uint64_t * )(start + page * container->base_page_bytes);
+        for (word = 0; word < words && values[word] == 0; ++word)
+            ;
+        if (word == words)
+        {
+            zero_map[page] = 1;
+            ++zero;
+        }
+    }
+    if (zero >= THP_RECLAIM_ZERO_THRESHOLD_PAGES)
+    {
+        // Coalesce runs of zero pages into one madvise each.
+        for (page = 0; page < pages && *failure == 0; page += run)
+        {
+            for (run = 0; page + run < pages && zero_map[page + run] == zero_map[page]; ++run)
+                ;
+            if (!zero_map[page])
+                continue;
+            if (madvise(start + page * container->base_page_bytes, run * container->base_page_bytes,
+                        MADV_DONTNEED) != 0)
+                *failure = errno;
+            else
+                released += run;
+        }
+        // Keep khugepaged from re-collapsing the released holes (max_ptes_none defaults to 511).
+        if (*failure == 0 && madvise(start, container->region_bytes, MADV_NOHUGEPAGE) != 0)
+            *failure = errno;
+    }
+    // Restore access before releasing waiting writers; they re-fault a fresh zero page if needed.
+    if (mprotect(start, container->region_bytes, PROT_READ | PROT_WRITE) != 0)
+        abort();
+    __atomic_store_n(&region->guard, THP_GUARD_NONE, __ATOMIC_SEQ_CST);
+    free(zero_map);
+    return released;
+}
+
+// One pass per epoch over promoted regions: close the previous epoch, demote regions idle
+// for THP_RECLAIM_COLD_EPOCHS, shrink mostly-zero regions, then open the next epoch.
+static void * _reclaim_main(void * argument)
+{
+    struct thp_handler * handler = argument;
+    struct thp_container * container = handler->container;
+    struct thp_region * region;
+    struct timespec deadline;
+    struct timespec started;
+    struct timespec ended;
+    unsigned char * start;
+    enum thp_region_state state;
+    size_t index;
+    size_t released;
+    int idle;
+    int failure = 0;
+    int action;
+    int result;
+
+    for (;;)
+    {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += (time_t)(THP_RECLAIM_INTERVAL_MS / 1000);
+        deadline.tv_nsec += (long)(THP_RECLAIM_INTERVAL_MS % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L)
+        {
+            deadline.tv_nsec -= 1000000000L;
+            ++deadline.tv_sec;
+        }
+        pthread_mutex_lock(&container->mutex);
+        while (!handler->reclaim_stop &&
+               pthread_cond_timedwait(&handler->reclaim_wake, &container->mutex, &deadline) != ETIMEDOUT)
+            ;
+        if (handler->reclaim_stop)
+        {
+            pthread_mutex_unlock(&container->mutex);
+            break;
+        }
+        // Promotion has priority: skip the pass while collapses are queued or running.
+        if (handler->queue_head != handler->queue_tail || handler->collapsing)
+        {
+            ++handler->stats.skipped_epochs;
+            pthread_mutex_unlock(&container->mutex);
+            continue;
+        }
+        handler->reclaim_busy = 1;
+        pthread_mutex_unlock(&container->mutex);
+
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        for (index = 0; index < container->region_count && failure == 0; ++index)
+        {
+            region = &container->regions[index];
+            start = (unsigned char * )container->base + index * container->region_bytes;
+            pthread_mutex_lock(&container->mutex);
+            state = region->state;
+            pthread_mutex_unlock(&container->mutex);
+            if (state == THP_DEMOTED)
+            {
+                // Keep sampling demoted regions; sustained use brings the huge page back.
+                // A hot region's guard was already reset by the signal handler, so whether an
+                // epoch is open must come from the reclaimer's own flag, not from the guard.
+                idle = region->sampled ? _sample_end(container, index, &failure) : -1;
+                region->sampled = 0;
+                pthread_mutex_lock(&container->mutex);
+                if (idle == 0)
+                    ++region->hot_epochs;
+                else if (idle == 1)
+                    region->hot_epochs = 0;
+                action = region->hot_epochs >= THP_RECLAIM_COLD_EPOCHS;
+                pthread_mutex_unlock(&container->mutex);
+                if (failure != 0)
+                    break;
+                if (action)
+                {
+                    result = madvise(start, container->region_bytes, MADV_HUGEPAGE) == 0 &&
+                             madvise(start, container->region_bytes, MADV_COLLAPSE) == 0 ? 0 : errno;
+                    pthread_mutex_lock(&container->mutex);
+                    region->hot_epochs = 0;
+                    if (result == 0)
+                    {
+                        region->state = THP_PROMOTED;
+                        region->idle_epochs = 0;
+                        ++handler->stats.repromoted_regions;
+                    }
+                    else
+                    {
+                        region->reclaim_errno = result;
+                        ++handler->stats.reclaim_failures;
+                    }
+                    pthread_mutex_unlock(&container->mutex);
+                }
+                failure = _sample_begin(container, index);
+                continue;
+            }
+            if (state != THP_PROMOTED)
+                continue;
+            idle = region->sampled ? _sample_end(container, index, &failure) : -1;
+            region->sampled = 0;
+            action = 0;
+            pthread_mutex_lock(&container->mutex);
+            if (idle == 1)
+                ++region->idle_epochs;
+            else if (idle == 0)
+                region->idle_epochs = 0;
+            if (region->idle_epochs >= THP_RECLAIM_COLD_EPOCHS)
+                action = 1; // demote
+            else if (region->scan_age == 0)
+                action = 2; // zero scan
+            region->scan_age = (region->scan_age + 1) % THP_RECLAIM_ZERO_SCAN_PERIOD;
+            pthread_mutex_unlock(&container->mutex);
+            if (failure != 0)
+                break;
+
+            if (action == 1)
+            {
+                // Non-destructive: dirty pages go to swap; without swap nothing is freed.
+                if (madvise(start, container->region_bytes, MADV_PAGEOUT) != 0 ||
+                    madvise(start, container->region_bytes, MADV_NOHUGEPAGE) != 0)
+                {
+                    pthread_mutex_lock(&container->mutex);
+                    region->reclaim_errno = errno;
+                    ++handler->stats.reclaim_failures;
+                    pthread_mutex_unlock(&container->mutex);
+                    continue;
+                }
+                pthread_mutex_lock(&container->mutex);
+                region->state = THP_DEMOTED;
+                region->idle_epochs = 0;
+                region->hot_epochs = 0;
+                ++handler->stats.demoted_regions;
+                pthread_mutex_unlock(&container->mutex);
+                failure = _sample_begin(container, index);
+                continue;
+            }
+            if (action == 2)
+            {
+                released = _shrink(container, index, &failure);
+                pthread_mutex_lock(&container->mutex);
+                ++handler->stats.zero_scans;
+                if (failure != 0)
+                {
+                    region->reclaim_errno = failure;
+                    ++handler->stats.reclaim_failures;
+                    failure = 0; // a failed shrink leaves the region intact and accessible
+                }
+                if (released != 0)
+                {
+                    region->state = THP_SHRUNK;
+                    region->shrunk_pages += released;
+                    ++handler->stats.shrunk_regions;
+                    handler->stats.shrunk_pages += released;
+                }
+                pthread_mutex_unlock(&container->mutex);
+                if (released != 0)
+                    continue;
+            }
+            failure = _sample_begin(container, index);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ended);
+        pthread_mutex_lock(&container->mutex);
+        handler->reclaim_busy = 0;
+        pthread_cond_broadcast(&handler->reclaim_idle);
+        ++handler->stats.reclaim_epochs;
+        handler->stats.reclaim_ns += _elapsed_ns(&started, &ended);
+        if (failure != 0 && handler->stats.runtime_errno == 0)
+            handler->stats.runtime_errno = failure;
+        pthread_mutex_unlock(&container->mutex);
+        if (failure != 0)
+            break;
+    }
+    // Leave every region accessible before the signal handler is removed.
+    for (index = 0; index < container->region_count; ++index)
+        if (__atomic_load_n(&container->regions[index].guard, __ATOMIC_SEQ_CST) == THP_GUARD_SAMPLING)
+            _sample_end(container, index, &failure);
+    if (failure != 0)
+    {
+        pthread_mutex_lock(&container->mutex);
+        if (handler->stats.runtime_errno == 0)
+            handler->stats.runtime_errno = failure;
         pthread_mutex_unlock(&container->mutex);
     }
     return NULL;
@@ -311,9 +712,16 @@ int thp_handler_start(struct thp_handler ** output, struct thp_container * conta
         return -1;
     }
     // Ordinary kernel policies must never acquire fault or promotion threads.
-    if (container->policy != THP_POLICY_SELECTIVE)
+    if (!THP_POLICY_TRACKED(container->policy))
     {
         errno = ENOTSUP;
+        return -1;
+    }
+    if (container->policy == THP_POLICY_SELECTIVE_RECLAIM &&
+        (THP_RECLAIM_INTERVAL_MS == 0 || THP_RECLAIM_COLD_EPOCHS == 0 || THP_RECLAIM_ZERO_THRESHOLD_PAGES == 0 ||
+         THP_RECLAIM_ZERO_THRESHOLD_PAGES > container->region_bytes / container->base_page_bytes))
+    {
+        errno = EINVAL;
         return -1;
     }
     // Claim the container before allocating thread state; it cannot be destroyed now.
@@ -342,6 +750,12 @@ int thp_handler_start(struct thp_handler ** output, struct thp_container * conta
     handler->worker_stop = 0;
     handler->stopped = 0;
     failure = pthread_cond_init(&handler->work_ready, NULL);
+    if (failure == 0)
+    {
+        failure = pthread_cond_init(&handler->reclaim_idle, NULL);
+        if (failure != 0)
+            pthread_cond_destroy(&handler->work_ready);
+    }
     if (failure != 0)
     {
         free(handler);
@@ -371,6 +785,45 @@ int thp_handler_start(struct thp_handler ** output, struct thp_container * conta
         failure = pthread_create(&handler->fault_thread, NULL, _fault_main, handler);
         handler->fault_started = failure == 0;
     }
+    if (failure == 0 && container->policy == THP_POLICY_SELECTIVE_RECLAIM)
+    {
+        pthread_condattr_t attributes;
+        struct sigaction action;
+        struct thp_container * expected = NULL;
+
+        failure = pthread_condattr_init(&attributes);
+        if (failure == 0)
+        {
+            failure = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+            if (failure == 0)
+                failure = pthread_cond_init(&handler->reclaim_wake, &attributes);
+            handler->reclaim_cond_ready = failure == 0;
+            pthread_condattr_destroy(&attributes);
+        }
+        // One sampled container per process: the signal handler has a single target.
+        if (failure == 0 && !__atomic_compare_exchange_n(&_sampled_container, &expected, container, 0,
+                                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            failure = EBUSY;
+        if (failure == 0)
+        {
+            memset(&action, 0, sizeof(action));
+            action.sa_sigaction = _segv;
+            action.sa_flags = SA_SIGINFO | SA_RESTART;
+            sigemptyset(&action.sa_mask);
+            if (sigaction(SIGSEGV, &action, &_previous_segv) != 0)
+            {
+                failure = errno;
+                __atomic_store_n(&_sampled_container, NULL, __ATOMIC_SEQ_CST);
+            }
+            else
+                handler->signal_installed = 1;
+        }
+        if (failure == 0)
+        {
+            failure = pthread_create(&handler->reclaim_thread, NULL, _reclaim_main, handler);
+            handler->reclaim_started = failure == 0;
+        }
+    }
     if (failure != 0)
     {
         thp_handler_destroy(&handler);
@@ -392,6 +845,11 @@ int thp_handler_snapshot(struct thp_handler * handler, struct thp_handler_stats 
     pthread_mutex_lock(&handler->container->mutex);
     *stats = handler->stats;
     pthread_mutex_unlock(&handler->container->mutex);
+    if (handler->container->policy == THP_POLICY_SELECTIVE_RECLAIM)
+    {
+        stats->sampling_faults = __atomic_load_n(&_sampling_faults, __ATOMIC_RELAXED);
+        stats->shrink_waits = __atomic_load_n(&_shrink_waits, __ATOMIC_RELAXED);
+    }
     return 0;
 }
 
@@ -408,6 +866,27 @@ int thp_handler_stop(struct thp_handler * handler)
     }
     if (!handler->stopped)
     {
+        // Reclaim stops first: it leaves every sampled region accessible before exiting.
+        if (handler->reclaim_started)
+        {
+            pthread_mutex_lock(&handler->container->mutex);
+            handler->reclaim_stop = 1;
+            pthread_cond_signal(&handler->reclaim_wake);
+            pthread_mutex_unlock(&handler->container->mutex);
+            failure = pthread_join(handler->reclaim_thread, NULL);
+            if (failure != 0)
+            {
+                errno = failure;
+                return -1;
+            }
+            handler->reclaim_started = 0;
+        }
+        if (handler->signal_installed)
+        {
+            sigaction(SIGSEGV, &_previous_segv, NULL);
+            __atomic_store_n(&_sampled_container, NULL, __ATOMIC_SEQ_CST);
+            handler->signal_installed = 0;
+        }
         if (handler->fault_started)
         {
             // An eventfd wakes poll without cancellation or periodic polling delays.
@@ -466,7 +945,7 @@ int thp_handler_destroy(struct thp_handler ** owner)
     if (handler == NULL)
         return 0;
     failure = thp_handler_stop(handler) == 0 ? 0 : errno;
-    if (handler->fault_started || handler->promotion_started)
+    if (handler->fault_started || handler->promotion_started || handler->reclaim_started)
     {
         errno = failure;
         return -1;
@@ -474,6 +953,9 @@ int thp_handler_destroy(struct thp_handler ** owner)
     if (handler->stop_fd >= 0)
         close(handler->stop_fd);
     pthread_cond_destroy(&handler->work_ready);
+    pthread_cond_destroy(&handler->reclaim_idle);
+    if (handler->reclaim_cond_ready)
+        pthread_cond_destroy(&handler->reclaim_wake);
     free(handler->queue);
     pthread_mutex_lock(&handler->container->mutex);
     handler->container->handler_attached = 0;

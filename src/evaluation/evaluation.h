@@ -11,12 +11,13 @@
 struct evaluation_options
 {
     const char * results; // private result path supplied by the Python driver
-    const char * pattern; // dense, sparse, random, or phase
+    const char * pattern; // dense, sparse, random, phase, or partial (first half of each region)
     enum thp_policy_mode policy; // mapping policy, independent of host settings
     size_t regions; // number of aligned regions
     size_t iterations; // steady-state repetitions within this sample
     size_t threads; // correctness workers (benchmark kernels are single-threaded)
     size_t wait_ms; // observation interval after population, equal across policies
+    size_t min_steady_ms; // repeat the steady phase until at least this long (0 = one pass of iterations)
     uint64_t seed; // reproducible access order
 };
 

@@ -150,6 +150,7 @@ int thp_container_create(struct thp_container ** output, size_t region_count,
         case THP_POLICY_DISABLED:
         case THP_POLICY_KHUGEPAGED:
         case THP_POLICY_SELECTIVE:
+        case THP_POLICY_SELECTIVE_RECLAIM:
             memory_advice = MADV_NOHUGEPAGE;
             break;
         default:
@@ -191,7 +192,7 @@ int thp_container_create(struct thp_container ** output, size_t region_count,
         goto destroy_container;
 
     // usual kernel policies are ready once mapping advice is installed
-    if (policy != THP_POLICY_SELECTIVE)
+    if (!THP_POLICY_TRACKED(policy))
     {
         *output = container;
         return 0;
@@ -276,7 +277,7 @@ int thp_container_touch(struct thp_container * container, size_t region_index,
         return -1;
     }
     // Ordinary kernel faults are not tracked by this module.
-    if (container->policy != THP_POLICY_SELECTIVE)
+    if (!THP_POLICY_TRACKED(container->policy))
     {
         errno = ENOTSUP;
         return -1;
@@ -310,7 +311,7 @@ int thp_container_region(struct thp_container * container, size_t index,
         return -1;
     }
     // Do not present absent measurements as zero-valued tracking results.
-    if (container->policy != THP_POLICY_SELECTIVE)
+    if (!THP_POLICY_TRACKED(container->policy))
     {
         errno = ENOTSUP;
         return -1;

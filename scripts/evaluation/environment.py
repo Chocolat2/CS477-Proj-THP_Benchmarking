@@ -21,7 +21,7 @@ state_directory = Path("/var/lib/thp-evaluation")
 thp_root = Path("/sys/kernel/mm/transparent_hugepage")
 uffd_path = Path("/proc/sys/vm/unprivileged_userfaultfd")
 boot_path = Path("/proc/sys/kernel/random/boot_id")
-policy_values = {"disabled": "never", "always": "always", "khugepaged": "madvise", "selective": "madvise"}
+policy_values = {"disabled": "never", "always": "always", "khugepaged": "madvise", "selective": "madvise", "selective_reclaim": "madvise"}
 defrag_schemes = {"always":"always", "defer":"defer", "defer+madvise":"defer+madvise", "madvise":"madvise", "never":"never"}
 # [CONFIGURATION] ENDs ==================
 
@@ -102,7 +102,8 @@ def main() -> int:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Disable smaller mTHP sizes during a managed 2 MiB experiment, restoring them later.
         size_paths = sorted(thp_root.glob("hugepages-*kB/enabled"))
-        paths = [thp_root / "enabled", *size_paths]
+        # defrag and use_zero_page are written per sample, so they must be journaled and restored too.
+        paths = [thp_root / "enabled", thp_root / "defrag", thp_root / "use_zero_page", *size_paths]
         if uffd_path.exists():
             paths.append(uffd_path)
         allowed = {str(path) for path in paths}
