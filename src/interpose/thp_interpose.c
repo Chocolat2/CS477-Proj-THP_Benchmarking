@@ -19,6 +19,13 @@
 // program's own sigaction/signal(SIGSEGV) is recorded but not installed (the sampling handler must
 // keep receiving its faults).
 //
+// Reservations (tcmalloc and similar allocators): a private anonymous PROT_NONE mmap of at least
+// THP_INTERPOSE_RESERVE_MIN_BYTES (2 MiB-aligned) is remembered. At the first mprotect() that makes
+// part of it writable, the whole reservation becomes one container mapped in place (the generated
+// container copy's thp_interpose_place_at), then the mprotect proceeds. The rest of the reservation
+// is read-write from then on (the allocator only touches ranges it unlocked). If the container
+// cannot be created, the PROT_NONE reservation is restored and left alone.
+//
 // After fork() the child never touches containers or handlers (their threads do not exist there):
 // it passes everything through and frees container memory with a plain munmap.
 //
@@ -29,6 +36,7 @@
 //   THP_INTERPOSE_RECLAIM_MIN_BYTES smallest container given selective_reclaim (67108864)
 //   THP_DENSITY_THRESHOLD_PAGES / THP_RUN_THRESHOLD_PAGES / THP_COLLAPSE_RETRIES (384 / 256 / 1)
 //   THP_RECLAIM_INTERVAL_MS / THP_RECLAIM_COLD_EPOCHS / THP_RECLAIM_ZERO_THRESHOLD_PAGES (100 / 10 / 256, the handler defaults)
+//   THP_INTERPOSE_RESERVE_MIN_BYTES smallest PROT_NONE reservation adopted on mprotect (67108864; 0 = never)
 //   THP_INTERPOSE_STATS             write a JSON summary to <path>.<pid> at exit
 //   THP_INTERPOSE_DISABLE=1         load but pass everything through
 # define _GNU_SOURCE
@@ -177,7 +185,9 @@ static size_t table_count, table_capacity;
 static __thread int guard __attribute__((tls_model("initial-exec"))); // initial-exec: no __tls_get_addr (it can malloc after dlopen -> recursion)
 //            // >0 while this thread is inside the interposer
 static int ready, disabled, forked_child, reclaim_owned, policy_reclaim;
-static size_t min_bytes = 4u << 20, max_containers = 1024, reclaim_min_bytes = 64u << 20;
+static int foreign_malloc;
+static void pool_start(void);
+static size_t min_bytes = 4u << 20, max_containers = 1024, reclaim_min_bytes = 64u << 20, reserve_min_bytes = 64u << 20;
 static const char * stats_path;
 static struct sigaction app_segv;     // program's SIGSEGV handler request, deferred while sampling
 static int app_segv_pending;
@@ -185,6 +195,7 @@ static struct
 {
     size_t created, created_bytes, destroyed, ejected, pass_cap, create_failures, reclaim_containers;
     size_t peak_live, peak_live_bytes, live_bytes, swallowed_sigsegv, realloc_moves;
+    size_t reservations_seen, reservations_adopted, adopt_failures, pool_empty;
     struct thp_handler_stats handler; // summed over stopped handlers (plus live ones at exit)
 } st;
 
@@ -374,6 +385,7 @@ __attribute__((constructor)) static void interpose_init(void)
         min_bytes = THP_REGION_BYTES;
     max_containers = env_size("THP_INTERPOSE_MAX_CONTAINERS", max_containers);
     reclaim_min_bytes = env_size("THP_INTERPOSE_RECLAIM_MIN_BYTES", reclaim_min_bytes);
+    reserve_min_bytes = env_size("THP_INTERPOSE_RESERVE_MIN_BYTES", reserve_min_bytes);
     THP_DENSITY_THRESHOLD_PAGES = env_size("THP_DENSITY_THRESHOLD_PAGES", 384);
     THP_RUN_THRESHOLD_PAGES = env_size("THP_RUN_THRESHOLD_PAGES", 256);
     THP_COLLAPSE_RETRIES = env_size("THP_COLLAPSE_RETRIES", 1);
@@ -387,6 +399,12 @@ __attribute__((constructor)) static void interpose_init(void)
         stats_path = strcpy(stats_copy, stats_env);
     pthread_atfork(before_fork, after_fork_parent, after_fork_child);
     ready = real_malloc && real_free && real_mmap && real_munmap;
+    if (ready && !disabled)
+    {
+        guard--;              // pool threads are created as ordinary threads
+        pool_start();
+        guard++;
+    }
     guard--;
 }
 
@@ -421,12 +439,15 @@ __attribute__((destructor)) static void interpose_fini(void)
                 "\"created_bytes\": %zu, \"destroyed\": %zu, \"ejected\": %zu, \"live_at_exit\": %zu, "
                 "\"peak_live\": %zu, \"peak_live_bytes\": %zu, \"pass_cap\": %zu, \"create_failures\": %zu, "
                 "\"reclaim_containers\": %zu, \"swallowed_sigsegv\": %zu, \"realloc_moves\": %zu, "
+                "\"reservations_seen\": %zu, \"reservations_adopted\": %zu, \"adopt_failures\": %zu, "
+                "\"pool_empty\": %zu, \"foreign_malloc\": %d, "
                 "\"fault_events\": %zu, \"distinct_pages\": %zu, \"stale_events\": %zu, \"collapse_attempts\": %zu, "
                 "\"collapse_failures\": %zu, \"promoted_regions\": %zu, \"failed_regions\": %zu, "
                 "\"collapse_ns\": %llu, \"runtime_errno\": %d}\n",
                 policy_reclaim ? "selective_reclaim" : "selective", forked_child, min_bytes, st.created,
                 st.created_bytes, st.destroyed, st.ejected, table_count, st.peak_live, st.peak_live_bytes,
                 st.pass_cap, st.create_failures, st.reclaim_containers, st.swallowed_sigsegv, st.realloc_moves,
+                st.reservations_seen, st.reservations_adopted, st.adopt_failures, st.pool_empty, foreign_malloc,
                 total.fault_events, total.distinct_pages, total.stale_events, total.collapse_attempts,
                 total.collapse_failures, total.promoted_regions, total.failed_regions,
                 (unsigned long long)total.collapse_ns, total.runtime_errno);
@@ -646,34 +667,113 @@ EXPORT size_t malloc_usable_size(void * p)
 }
 
 // [THREADS] =============================
-// Threads started from inside the interposer (the handler's fault / promotion / reclaim threads)
-// stay inside it for their whole life: their allocations go to the private arena and their own
-// mmap calls are never turned into containers.
-struct thread_start { void * (*fn)(void *); void * arg; };
-static void * inside_start(void * raw)
+// The handler starts its fault / promotion / reclaim threads with pthread_create(). From inside a
+// hook that can run while the program holds its own allocator lock (jemalloc's or tcmalloc's mmap /
+// mprotect), a real pthread_create would allocate the new thread's TLS through that allocator and
+// deadlock (with tcmalloc linked into the executable, glibc always allocates through it). So under
+// guard the hook does not create a thread: it hands the function to an idle, already running pool
+// thread and returns that thread's id (pthread_join works: the pool thread exits when the function
+// returns). A keeper thread tops the pool up from outside any lock. If the pool is empty, a process
+// whose malloc is ours falls back to a real pthread_create (its TLS then comes from the private
+// arena); a process with a foreign allocator gets EAGAIN and the container is not created.
+// Pool threads run with guard = 1 for life: their allocations go to the private arena and their
+// own mmap calls are never turned into containers.
+# include <semaphore.h>
+# define POOL_TARGET 16
+struct spare { struct spare * next; pthread_t id; sem_t go; void * (*fn)(void *); void * arg; };
+static struct spare * pool_idle;
+static size_t pool_count;
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_low = PTHREAD_COND_INITIALIZER;
+static int (*real_create)(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
+
+static void * spare_main(void * raw)
 {
-    struct thread_start start = *(struct thread_start *)raw;
-    arena_release(raw);
+    struct spare * self = raw;
     guard = 1;
-    return start.fn(start.arg);
+    while (sem_wait(&self->go) != 0)
+        ;
+    void * (*fn)(void *) = self->fn, * arg = self->arg;
+    sem_destroy(&self->go);
+    arena_release(self);
+    return fn(arg);
+}
+
+static int spare_add(void)   // called without guard, outside any interposer lock
+{
+    struct spare * s = arena_alloc(sizeof(*s), 1);
+    if (s == NULL || sem_init(&s->go, 0, 0) != 0)
+        return -1;
+    if (real_create(&s->id, NULL, spare_main, s) != 0)
+    {
+        sem_destroy(&s->go);
+        arena_release(s);
+        return -1;
+    }
+    pthread_mutex_lock(&pool_lock);
+    s->next = pool_idle;
+    pool_idle = s;
+    ++pool_count;
+    pthread_mutex_unlock(&pool_lock);
+    return 0;
+}
+
+static void * keeper_main(void * unused)
+{
+    (void)unused;
+    for (;;)
+    {
+        pthread_mutex_lock(&pool_lock);
+        while (pool_count >= POOL_TARGET)
+            pthread_cond_wait(&pool_low, &pool_lock);
+        pthread_mutex_unlock(&pool_lock);
+        if (spare_add() != 0)
+            usleep(10000);
+    }
+    return NULL;
+}
+
+static void pool_start(void)   // constructor: no program lock can be held yet
+{
+    real_create = dlsym(RTLD_NEXT, "pthread_create");
+    void * global_malloc = dlsym(RTLD_DEFAULT, "malloc");
+    foreign_malloc = global_malloc != NULL && global_malloc != (void *)malloc;
+    if (real_create == NULL)
+        return;
+    for (int i = 0; i < POOL_TARGET; ++i)
+        spare_add();
+    pthread_t keeper;
+    if (real_create(&keeper, NULL, keeper_main, NULL) == 0)
+        pthread_detach(keeper);
 }
 
 EXPORT int pthread_create(pthread_t * thread, const pthread_attr_t * attr, void * (*fn)(void *), void * arg)
 {
-    static int (*real_create)(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
     if (real_create == NULL)
         real_create = dlsym(RTLD_NEXT, "pthread_create");
     if (!guard)
         return real_create(thread, attr, fn, arg);
-    struct thread_start * start = arena_alloc(sizeof(*start), 0);
-    if (start == NULL)
-        return EAGAIN;
-    start->fn = fn;
-    start->arg = arg;
-    int failure = real_create(thread, attr, inside_start, start);
-    if (failure)
-        arena_release(start);
-    return failure;
+    pthread_mutex_lock(&pool_lock);
+    struct spare * s = pool_idle;
+    if (s)
+    {
+        pool_idle = s->next;
+        --pool_count;
+        pthread_cond_signal(&pool_low);
+    }
+    pthread_mutex_unlock(&pool_lock);
+    if (s == NULL)
+    {
+        __atomic_add_fetch(&st.pool_empty, 1, __ATOMIC_RELAXED);
+        if (foreign_malloc)
+            return EAGAIN;
+        return real_create(thread, attr, fn, arg);   // TLS from our malloc -> private arena (guard)
+    }
+    s->fn = fn;
+    s->arg = arg;
+    *thread = s->id;
+    sem_post(&s->go);
+    return 0;
 }
 
 // [MMAP FAMILY] =========================
@@ -704,9 +804,104 @@ static void eject_overlapping(void * start, size_t length)
     guard--;
 }
 
+// [RESERVATIONS] ========================
+# define MAX_RESERVATIONS 256
+extern __thread void * thp_interpose_place_at;   // generated container copy (gen_container.py)
+static struct { uintptr_t start, end; } reservations[MAX_RESERVATIONS];
+static size_t reservation_count;                    // under lock
+
+static int reservable(size_t length, int prot, int flags, int fd)
+{
+    return !guard && ready && !forked_child && !disabled && reserve_min_bytes && fd == -1 &&
+           length >= reserve_min_bytes && length % THP_REGION_BYTES == 0 && prot == PROT_NONE &&
+           (flags & MAP_ANONYMOUS) && (flags & MAP_PRIVATE) && !(flags & (MAP_SHARED | MAP_HUGETLB | MAP_FIXED));
+}
+
+static void reservation_add(void * p, size_t length)
+{
+    if (((uintptr_t)p & (THP_REGION_BYTES - 1)) != 0)
+        return;
+    guard++;
+    pthread_mutex_lock(&lock);
+    if (reservation_count < MAX_RESERVATIONS)
+    {
+        reservations[reservation_count].start = (uintptr_t)p;
+        reservations[reservation_count].end = (uintptr_t)p + length;
+        ++reservation_count;
+        ++st.reservations_seen;
+    }
+    pthread_mutex_unlock(&lock);
+    guard--;
+}
+
+// Forget every reservation overlapping [start, start + length) (munmap, mremap, MAP_FIXED over it).
+static void reservation_drop(void * start, size_t length)
+{
+    if (guard || !__atomic_load_n(&reservation_count, __ATOMIC_RELAXED))
+        return;
+    guard++;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < reservation_count;)
+        if (reservations[i].start < (uintptr_t)start + length && (uintptr_t)start < reservations[i].end)
+            reservations[i] = reservations[--reservation_count];
+        else
+            ++i;
+    pthread_mutex_unlock(&lock);
+    guard--;
+}
+
+// First writable mprotect into a reservation: map the whole reservation as one container in place.
+static void reservation_adopt(void * addr)
+{
+    guard++;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < reservation_count; ++i)
+    {
+        if ((uintptr_t)addr < reservations[i].start || (uintptr_t)addr >= reservations[i].end)
+            continue;
+        uintptr_t start = reservations[i].start, end = reservations[i].end;
+        reservations[i] = reservations[--reservation_count];   // adopted or not: never again
+        thp_interpose_place_at = (void *)start;
+        void * p = container_new(end - start, 1);
+        thp_interpose_place_at = NULL;
+        if (p == (void *)start)
+            ++st.reservations_adopted;
+        else
+        {
+            // container creation may have mapped (and then unmapped) the range: put the reservation back
+            if (real_mmap((void *)start, end - start, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+                errno = ENOMEM;   // only short of memory; the program's mprotect then fails too
+            ++st.adopt_failures;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    guard--;
+}
+
+EXPORT int mprotect(void * addr, size_t length, int prot)
+{
+    static int (*real_mprotect)(void *, size_t, int);
+    if (real_mprotect == NULL)
+        real_mprotect = dlsym(RTLD_NEXT, "mprotect");
+    if (!guard && (prot & PROT_WRITE) && !forked_child && __atomic_load_n(&reservation_count, __ATOMIC_RELAXED))
+        reservation_adopt(addr);
+    return real_mprotect(addr, length, prot);
+}
+
 EXPORT void * mmap(void * addr, size_t length, int prot, int flags, int fd, off_t offset)
 {
     RESOLVE();
+    if (reservable(length, prot, flags, fd))
+    {
+        void * p = real_mmap(addr, length, prot, flags, fd, offset);
+        if (p != MAP_FAILED)
+            reservation_add(p, length);
+        return p;
+    }
+    if (flags & MAP_FIXED)
+        reservation_drop(addr, length);
     if (interceptable(addr, length, prot, flags, fd))
     {
         guard++;
@@ -755,6 +950,7 @@ EXPORT int munmap(void * addr, size_t length)
         guard--;
         eject_overlapping(addr, length);   // partial unmap: release tracking, then unmap normally
     }
+    reservation_drop(addr, length);
     return real_munmap(addr, length);
 }
 
@@ -771,6 +967,7 @@ EXPORT void * mremap(void * old, size_t old_length, size_t new_length, int flags
         eject_overlapping(new_address, new_length);
     }
     eject_overlapping(old, old_length);
+    reservation_drop(old, old_length);
     return (flags & MREMAP_FIXED) ? real_mremap(old, old_length, new_length, flags, new_address)
                                   : real_mremap(old, old_length, new_length, flags);
 }
