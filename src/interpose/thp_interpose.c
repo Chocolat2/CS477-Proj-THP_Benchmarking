@@ -26,17 +26,43 @@
 // is read-write from then on (the allocator only touches ranges it unlocked). If the container
 // cannot be created, the PROT_NONE reservation is restored and left alone.
 //
+// Kernel accesses to a sampled region: while the reclaim thread holds a region PROT_NONE (sampling)
+// or PROT_READ (zero shrink), a read()/recv() into it - or a write()/send() from it - fails with
+// EFAULT instead of faulting (only user-mode accesses raise the SIGSEGV that restores access).
+// The read/write-family wrappers below therefore retry such a call after touching every 2 MiB
+// region of the buffer that lies in the reclaim container from user space (an atomic no-op RMW, so
+// both PROT_NONE and PROT_READ fault and are restored by the sampling handler). When the kernel
+// already moved some bytes before reaching such a region it returns a short count instead of
+// EFAULT; read/pread/write/pwrite on a regular file then continue with the rest (a further call
+// cannot block there, and returns 0 at the real end of file). Pipes and sockets keep their short
+// transfers, which callers must handle anyway. stdio's fread() and
+// other glibc-internal callers use the raw syscall and are not covered.
+// The sampling handler's own fallback for a SIGSEGV it does not own (signal(SIGSEGV, SIG_DFL), then
+// re-execution) is compiled to thp_interpose_segv_fallback(), which installs the default action (or
+// the program's deferred handler) with the real sigaction: the deferral below must not swallow it,
+// or the faulting instruction re-executes forever.
+// Its madvise() calls are likewise compiled to thp_interpose_madvise() (also used by the bpf backend):
+// a MADV_COLLAPSE that fails with EAGAIN sleeps THP_INTERPOSE_COLLAPSE_BACKOFF_US before returning,
+// so the caller's retry is not immediate. On 6.17, collapsing a region that is still being
+// first-touched fails with EAGAIN (pages faulted after the call's single lru_add_drain_all() are not on
+// the LRU yet: SCAN_PAGE_LRU / SCAN_PAGE_COUNT), and back-to-back retries hit the same state;
+// 6.8 showed no such failures. Measured on 6.17: 2-15 of 32 regions promoted with 4 immediate
+// tries, 32 of 32 with 4 tries spaced by 200 us or 1 ms.
+//
 // After fork() the child never touches containers or handlers (their threads do not exist there):
 // it passes everything through and frees container memory with a plain munmap.
 //
 // Environment (defaults from config.default.json "policy"):
-//   THP_INTERPOSE_POLICY            selective | selective_reclaim          (selective)
+//   THP_INTERPOSE_POLICY            selective | selective_reclaim | bpf    (selective)
+//                                   bpf: only in libthp_interpose_bpf.so (bpf/thp_bpf_backend.c), which
+//                                   resolves first touches with a bpf_fault program instead of userfaultfd
 //   THP_INTERPOSE_MIN_BYTES         smallest request routed to a container (4194304)
 //   THP_INTERPOSE_MAX_CONTAINERS    live-container cap; beyond it requests pass through (1024)
 //   THP_INTERPOSE_RECLAIM_MIN_BYTES smallest container given selective_reclaim (67108864)
 //   THP_DENSITY_THRESHOLD_PAGES / THP_RUN_THRESHOLD_PAGES / THP_COLLAPSE_RETRIES (384 / 256 / 1)
 //   THP_RECLAIM_INTERVAL_MS / THP_RECLAIM_COLD_EPOCHS / THP_RECLAIM_ZERO_THRESHOLD_PAGES (100 / 10 / 256, the handler defaults)
 //   THP_INTERPOSE_RESERVE_MIN_BYTES smallest PROT_NONE reservation adopted on mprotect (67108864; 0 = never)
+//   THP_INTERPOSE_COLLAPSE_BACKOFF_US pause after a MADV_COLLAPSE EAGAIN, before the retry (1000; 0 = none)
 //   THP_INTERPOSE_STATS             write a JSON summary to <path>.<pid> at exit
 //   THP_INTERPOSE_DISABLE=1         load but pass everything through
 # define _GNU_SOURCE
@@ -186,11 +212,19 @@ static __thread int guard __attribute__((tls_model("initial-exec"))); // initial
 //            // >0 while this thread is inside the interposer
 static int ready, disabled, forked_child, reclaim_owned, policy_reclaim;
 static int foreign_malloc;
+static const char * policy_name = "selective";
+#ifdef THP_INTERPOSE_BPF
+void thp_bpf_counters(unsigned long long out[6]);
+int thp_bpf_load_errno(void);
+#endif
 static void pool_start(void);
 static size_t min_bytes = 4u << 20, max_containers = 1024, reclaim_min_bytes = 64u << 20, reserve_min_bytes = 64u << 20;
 static const char * stats_path;
 static struct sigaction app_segv;     // program's SIGSEGV handler request, deferred while sampling
 static int app_segv_pending;
+static uintptr_t reclaim_base, reclaim_end;   // the reclaim container's range (0, 0 if none)
+static size_t efault_retries, efault_unresolved, short_continues;
+static size_t collapse_backoff_us = 1000, collapse_backoffs, mremap_merges;
 static struct
 {
     size_t created, created_bytes, destroyed, ejected, pass_cap, create_failures, reclaim_containers;
@@ -257,6 +291,8 @@ static void * container_new(size_t size, int from_mmap)
     {
         reclaim_owned = 1;
         ++st.reclaim_containers;
+        __atomic_store_n(&reclaim_end, (uintptr_t)container->base + container->length, __ATOMIC_RELEASE);
+        __atomic_store_n(&reclaim_base, (uintptr_t)container->base, __ATOMIC_RELEASE);
     }
     table[table_count++] = (struct entry){ container, handler, size, from_mmap, reclaim };
     ++st.created;
@@ -286,6 +322,11 @@ static struct thp_container * entry_release(size_t index)
     struct thp_handler_stats s;
     table[index] = table[--table_count];
     st.live_bytes -= e.container->length;
+    if (e.reclaim)
+    {
+        __atomic_store_n(&reclaim_base, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&reclaim_end, 0, __ATOMIC_RELEASE);
+    }
     thp_handler_stop(e.handler);
     if (thp_handler_snapshot(e.handler, &s) == 0)
         add_stats(&s);
@@ -379,6 +420,12 @@ __attribute__((constructor)) static void interpose_init(void)
     resolve();
     const char * policy = getenv("THP_INTERPOSE_POLICY");
     policy_reclaim = policy && strcmp(policy, "selective_reclaim") == 0;
+#ifdef THP_INTERPOSE_BPF
+    policy_reclaim = 0;   // the bpf backend implements selective only
+    policy_name = "bpf";
+#else
+    policy_name = policy_reclaim ? "selective_reclaim" : "selective";
+#endif
     disabled = env_size("THP_INTERPOSE_DISABLE", 0) != 0;
     min_bytes = env_size("THP_INTERPOSE_MIN_BYTES", min_bytes);
     if (min_bytes < THP_REGION_BYTES)
@@ -389,6 +436,7 @@ __attribute__((constructor)) static void interpose_init(void)
     THP_DENSITY_THRESHOLD_PAGES = env_size("THP_DENSITY_THRESHOLD_PAGES", 384);
     THP_RUN_THRESHOLD_PAGES = env_size("THP_RUN_THRESHOLD_PAGES", 256);
     THP_COLLAPSE_RETRIES = env_size("THP_COLLAPSE_RETRIES", 1);
+    collapse_backoff_us = env_size("THP_INTERPOSE_COLLAPSE_BACKOFF_US", collapse_backoff_us);
     THP_RECLAIM_INTERVAL_MS = env_size("THP_RECLAIM_INTERVAL_MS", 100);
     THP_RECLAIM_COLD_EPOCHS = env_size("THP_RECLAIM_COLD_EPOCHS", 10);
     THP_RECLAIM_ZERO_THRESHOLD_PAGES = env_size("THP_RECLAIM_ZERO_THRESHOLD_PAGES", 256);
@@ -430,6 +478,14 @@ __attribute__((destructor)) static void interpose_fini(void)
                 if (s.runtime_errno && !total.runtime_errno)
                     total.runtime_errno = s.runtime_errno;
             }
+    char bpf_json[400] = "";
+#ifdef THP_INTERPOSE_BPF
+    unsigned long long b[6];
+    thp_bpf_counters(b);
+    snprintf(bpf_json, sizeof(bpf_json), ", \"bpf_fault_events\": %llu, \"bpf_distinct_pages\": %llu, "
+             "\"bpf_duplicate_faults\": %llu, \"bpf_published\": %llu, \"bpf_ring_full\": %llu, "
+             "\"bpf_map_full\": %llu, \"bpf_load_errno\": %d", b[0], b[1], b[2], b[3], b[4], b[5], thp_bpf_load_errno());
+#endif
     char path[4096];
     snprintf(path, sizeof(path), "%s.%d", stats_path, (int)getpid());
     FILE * out = fopen(path, "w");
@@ -440,17 +496,18 @@ __attribute__((destructor)) static void interpose_fini(void)
                 "\"peak_live\": %zu, \"peak_live_bytes\": %zu, \"pass_cap\": %zu, \"create_failures\": %zu, "
                 "\"reclaim_containers\": %zu, \"swallowed_sigsegv\": %zu, \"realloc_moves\": %zu, "
                 "\"reservations_seen\": %zu, \"reservations_adopted\": %zu, \"adopt_failures\": %zu, "
-                "\"pool_empty\": %zu, \"foreign_malloc\": %d, "
+                "\"pool_empty\": %zu, \"foreign_malloc\": %d, \"efault_retries\": %zu, \"efault_unresolved\": %zu, \"short_continues\": %zu, \"collapse_backoffs\": %zu, \"mremap_merges\": %zu, "
                 "\"fault_events\": %zu, \"distinct_pages\": %zu, \"stale_events\": %zu, \"collapse_attempts\": %zu, "
                 "\"collapse_failures\": %zu, \"promoted_regions\": %zu, \"failed_regions\": %zu, "
-                "\"collapse_ns\": %llu, \"runtime_errno\": %d}\n",
-                policy_reclaim ? "selective_reclaim" : "selective", forked_child, min_bytes, st.created,
+                "\"collapse_ns\": %llu, \"runtime_errno\": %d%s}\n",
+                policy_name, forked_child, min_bytes, st.created,
                 st.created_bytes, st.destroyed, st.ejected, table_count, st.peak_live, st.peak_live_bytes,
                 st.pass_cap, st.create_failures, st.reclaim_containers, st.swallowed_sigsegv, st.realloc_moves,
                 st.reservations_seen, st.reservations_adopted, st.adopt_failures, st.pool_empty, foreign_malloc,
+                efault_retries, efault_unresolved, short_continues, collapse_backoffs, mremap_merges,
                 total.fault_events, total.distinct_pages, total.stale_events, total.collapse_attempts,
                 total.collapse_failures, total.promoted_regions, total.failed_regions,
-                (unsigned long long)total.collapse_ns, total.runtime_errno);
+                (unsigned long long)total.collapse_ns, total.runtime_errno, bpf_json);
         fclose(out);
     }
     pthread_mutex_unlock(&lock);
@@ -786,10 +843,12 @@ static int interceptable(void * addr, size_t length, int prot, int flags, int fd
 }
 
 // Eject any container overlapping [start, start + length) before the caller changes it.
-static void eject_overlapping(void * start, size_t length)
+// Returns 1 when a container was ejected.
+static int eject_overlapping(void * start, size_t length)
 {
+    int ejected = 0;
     if (guard || !__atomic_load_n(&table_count, __ATOMIC_RELAXED))
-        return;
+        return 0;
     guard++;
     pthread_mutex_lock(&lock);
     ssize_t i;
@@ -799,9 +858,11 @@ static void eject_overlapping(void * start, size_t length)
             table[i] = table[--table_count];
         else
             entry_eject((size_t)i);
+        ejected = 1;
     }
     pthread_mutex_unlock(&lock);
     guard--;
+    return ejected;
 }
 
 // [RESERVATIONS] ========================
@@ -966,10 +1027,22 @@ EXPORT void * mremap(void * old, size_t old_length, size_t new_length, int flags
         va_end(args);
         eject_overlapping(new_address, new_length);
     }
-    eject_overlapping(old, old_length);
+    int ejected = eject_overlapping(old, old_length);
     reservation_drop(old, old_length);
-    return (flags & MREMAP_FIXED) ? real_mremap(old, old_length, new_length, flags, new_address)
-                                  : real_mremap(old, old_length, new_length, flags);
+    void * result = (flags & MREMAP_FIXED) ? real_mremap(old, old_length, new_length, flags, new_address)
+                                           : real_mremap(old, old_length, new_length, flags);
+    // A container whose regions were only partly promoted is split into MADV_HUGEPAGE and
+    // MADV_NOHUGEPAGE VMAs, and a resizing mremap() must stay within one VMA (EFAULT). Make the
+    // ejected range uniform (MADV_HUGEPAGE, which lets the VMAs merge) and retry once. Seen with the
+    // bpf backend, whose first touches are fast enough for a program to mremap a container while
+    // its promotions are still in flight.
+    if (result == MAP_FAILED && errno == EFAULT && ejected && madvise(old, old_length, MADV_HUGEPAGE) == 0)
+    {
+        __atomic_add_fetch(&mremap_merges, 1, __ATOMIC_RELAXED);
+        result = (flags & MREMAP_FIXED) ? real_mremap(old, old_length, new_length, flags, new_address)
+                                        : real_mremap(old, old_length, new_length, flags);
+    }
+    return result;
 }
 
 // [SIGNALS] =============================
@@ -1001,3 +1074,197 @@ EXPORT sighandler_t signal(int signum, sighandler_t handler)
         return SIG_ERR;
     return old.sa_handler;
 }
+
+// The sampling handler's signal(SIGSEGV, SIG_DFL) for a fault outside its container (see the header).
+__attribute__((visibility("hidden"))) sighandler_t thp_interpose_segv_fallback(int signum, sighandler_t handler)
+{
+    struct sigaction act = { 0 };
+    if (signum == SIGSEGV && app_segv_pending)
+        act = app_segv;            // the program asked for its own handler meanwhile: it gets this fault
+    else
+    {
+        act.sa_handler = handler;
+        sigemptyset(&act.sa_mask);
+    }
+    if (real_sigaction == NULL)
+        real_sigaction = dlsym(RTLD_NEXT, "sigaction");
+    return real_sigaction(signum, &act, NULL) == 0 ? SIG_DFL : SIG_ERR;
+}
+
+// The handlers' madvise() (see the header): a pause after a MADV_COLLAPSE EAGAIN.
+# ifndef MADV_COLLAPSE
+#  define MADV_COLLAPSE 25
+# endif
+__attribute__((visibility("hidden"))) int thp_interpose_madvise(void * address, size_t length, int advice)
+{
+    int result = madvise(address, length, advice);
+    if (result != 0 && advice == MADV_COLLAPSE && errno == EAGAIN && collapse_backoff_us != 0)
+    {
+        __atomic_add_fetch(&collapse_backoffs, 1, __ATOMIC_RELAXED);
+        usleep((useconds_t)collapse_backoff_us);
+        errno = EAGAIN;
+    }
+    return result;
+}
+
+// [KERNEL ACCESS RETRY] =================
+# include <sys/socket.h>
+# include <sys/uio.h>
+# define EFAULT_MAX_RETRIES 1000
+
+// Touch every region of [p, p + n) inside the reclaim container; 1 if anything was touched.
+static int touch_reclaim(const void * p, size_t n)
+{
+    uintptr_t base = __atomic_load_n(&reclaim_base, __ATOMIC_ACQUIRE);
+    uintptr_t end = __atomic_load_n(&reclaim_end, __ATOMIC_ACQUIRE);
+    uintptr_t lo = (uintptr_t)p, hi = lo + n;
+    if (base == 0 || n == 0 || hi <= base || lo >= end)
+        return 0;
+    if (lo < base)
+        lo = base;
+    if (hi > end)
+        hi = end;
+    for (uintptr_t a = lo; a < hi; a = (a & ~(uintptr_t)(THP_REGION_BYTES - 1)) + THP_REGION_BYTES)
+        __atomic_fetch_or((unsigned char *)a, 0, __ATOMIC_RELAXED);
+    return 1;
+}
+
+static int touch_iov(const struct iovec * iov, int count)
+{
+    int touched = 0;
+    for (int i = 0; iov && i < count; ++i)
+        touched |= touch_reclaim(iov[i].iov_base, iov[i].iov_len);
+    return touched;
+}
+
+// Retry CALL while it fails with EFAULT and TOUCH found part of the buffer in the reclaim container.
+# define RETRY_EFAULT(type, real, name, args, call, touch)                                   \
+    do {                                                                                     \
+        if (real == NULL)                                                                    \
+            real = (type)dlsym(RTLD_NEXT, name);                                             \
+        for (int attempt = 0;; ++attempt)                                                    \
+        {                                                                                    \
+            ssize_t r = call;                                                                \
+            if (r >= 0 || errno != EFAULT || forked_child)                                   \
+                return r;                                                                    \
+            int saved = errno;                                                               \
+            if (attempt == EFAULT_MAX_RETRIES || !(touch))                                   \
+            {                                                                                \
+                if (attempt)                                                                 \
+                    __atomic_add_fetch(&efault_unresolved, 1, __ATOMIC_RELAXED);             \
+                errno = saved;                                                               \
+                return r;                                                                    \
+            }                                                                                \
+            __atomic_add_fetch(&efault_retries, 1, __ATOMIC_RELAXED);                        \
+        }                                                                                    \
+    } while (0)
+
+typedef ssize_t (*rw_fn)(int, void *, size_t);
+typedef ssize_t (*prw_fn)(int, void *, size_t, off_t);
+typedef ssize_t (*iov_fn)(int, const struct iovec *, int);
+typedef ssize_t (*piov_fn)(int, const struct iovec *, int, off_t);
+typedef ssize_t (*recvfrom_fn)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+typedef ssize_t (*sendto_fn)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+typedef ssize_t (*msg_fn)(int, const struct msghdr *, int);
+typedef ssize_t (*recv_fn)(int, void *, size_t, int);
+static rw_fn r_read, r_write;
+static prw_fn r_pread, r_pread64, r_pwrite, r_pwrite64;
+static iov_fn r_readv, r_writev;
+static piov_fn r_preadv, r_preadv64, r_pwritev, r_pwritev64;
+static recv_fn r_recv, r_send;
+static recvfrom_fn r_recvfrom;
+static sendto_fn r_sendto;
+static msg_fn r_recvmsg, r_sendmsg;
+
+EXPORT ssize_t readv(int fd, const struct iovec * iov, int count)
+{ RETRY_EFAULT(iov_fn, r_readv, "readv", , r_readv(fd, iov, count), touch_iov(iov, count)); }
+EXPORT ssize_t writev(int fd, const struct iovec * iov, int count)
+{ RETRY_EFAULT(iov_fn, r_writev, "writev", , r_writev(fd, iov, count), touch_iov(iov, count)); }
+EXPORT ssize_t preadv(int fd, const struct iovec * iov, int count, off_t off)
+{ RETRY_EFAULT(piov_fn, r_preadv, "preadv", , r_preadv(fd, iov, count, off), touch_iov(iov, count)); }
+EXPORT ssize_t preadv64(int fd, const struct iovec * iov, int count, off_t off)
+{ RETRY_EFAULT(piov_fn, r_preadv64, "preadv64", , r_preadv64(fd, iov, count, off), touch_iov(iov, count)); }
+EXPORT ssize_t pwritev(int fd, const struct iovec * iov, int count, off_t off)
+{ RETRY_EFAULT(piov_fn, r_pwritev, "pwritev", , r_pwritev(fd, iov, count, off), touch_iov(iov, count)); }
+EXPORT ssize_t pwritev64(int fd, const struct iovec * iov, int count, off_t off)
+{ RETRY_EFAULT(piov_fn, r_pwritev64, "pwritev64", , r_pwritev64(fd, iov, count, off), touch_iov(iov, count)); }
+EXPORT ssize_t recv(int fd, void * buf, size_t n, int flags)
+{ RETRY_EFAULT(recv_fn, r_recv, "recv", , r_recv(fd, buf, n, flags), touch_reclaim(buf, n)); }
+EXPORT ssize_t send(int fd, const void * buf, size_t n, int flags)
+{ RETRY_EFAULT(recv_fn, r_send, "send", , r_send(fd, (void *)buf, n, flags), touch_reclaim(buf, n)); }
+EXPORT ssize_t recvfrom(int fd, void * buf, size_t n, int flags, struct sockaddr * from, socklen_t * len)
+{ RETRY_EFAULT(recvfrom_fn, r_recvfrom, "recvfrom", , r_recvfrom(fd, buf, n, flags, from, len), touch_reclaim(buf, n)); }
+EXPORT ssize_t sendto(int fd, const void * buf, size_t n, int flags, const struct sockaddr * to, socklen_t len)
+{ RETRY_EFAULT(sendto_fn, r_sendto, "sendto", , r_sendto(fd, buf, n, flags, to, len), touch_reclaim(buf, n)); }
+EXPORT ssize_t recvmsg(int fd, struct msghdr * msg, int flags)
+{ RETRY_EFAULT(msg_fn, r_recvmsg, "recvmsg", , r_recvmsg(fd, msg, flags), touch_iov(msg->msg_iov, (int)msg->msg_iovlen)); }
+EXPORT ssize_t sendmsg(int fd, const struct msghdr * msg, int flags)
+{ RETRY_EFAULT(msg_fn, r_sendmsg, "sendmsg", , r_sendmsg(fd, msg, flags), touch_iov(msg->msg_iov, (int)msg->msg_iovlen)); }
+
+# include <sys/stat.h>
+static int in_reclaim(const void * p, size_t n)
+{
+    uintptr_t base = __atomic_load_n(&reclaim_base, __ATOMIC_ACQUIRE);
+    uintptr_t end = __atomic_load_n(&reclaim_end, __ATOMIC_ACQUIRE);
+    return base != 0 && n != 0 && (uintptr_t)p < end && (uintptr_t)p + n > base;
+}
+
+static int regular_file(int fd)
+{
+    struct stat s;
+    return fstat(fd, &s) == 0 && S_ISREG(s.st_mode);
+}
+
+enum rw_kind { RW_READ, RW_PREAD, RW_PREAD64, RW_WRITE, RW_PWRITE, RW_PWRITE64 };
+
+static ssize_t rw_call(enum rw_kind kind, int fd, char * buf, size_t n, off_t off)
+{
+    switch (kind)
+    {
+    case RW_READ:     if (!r_read) r_read = (rw_fn)dlsym(RTLD_NEXT, "read");              return r_read(fd, buf, n);
+    case RW_PREAD:    if (!r_pread) r_pread = (prw_fn)dlsym(RTLD_NEXT, "pread");          return r_pread(fd, buf, n, off);
+    case RW_PREAD64:  if (!r_pread64) r_pread64 = (prw_fn)dlsym(RTLD_NEXT, "pread64");    return r_pread64(fd, buf, n, off);
+    case RW_WRITE:    if (!r_write) r_write = (rw_fn)dlsym(RTLD_NEXT, "write");           return r_write(fd, buf, n);
+    case RW_PWRITE:   if (!r_pwrite) r_pwrite = (prw_fn)dlsym(RTLD_NEXT, "pwrite");       return r_pwrite(fd, buf, n, off);
+    default:          if (!r_pwrite64) r_pwrite64 = (prw_fn)dlsym(RTLD_NEXT, "pwrite64"); return r_pwrite64(fd, buf, n, off);
+    }
+}
+
+// One logical transfer: retry EFAULT inside the reclaim container, continue short transfers of a
+// regular file whose remaining buffer lies there. Partial progress is returned like the kernel does.
+static ssize_t rw_transfer(enum rw_kind kind, int fd, char * buf, size_t n, off_t off)
+{
+    size_t done = 0;
+    int attempts = 0;
+    for (;;)
+    {
+        ssize_t r = rw_call(kind, fd, buf + done, n - done, off + (off_t)done);
+        if (forked_child)
+            return r < 0 ? (done ? (ssize_t)done : r) : (ssize_t)(done + (size_t)r);
+        if (r < 0)
+        {
+            int saved = errno;
+            if (saved == EFAULT && attempts < EFAULT_MAX_RETRIES && touch_reclaim(buf + done, n - done))
+            {
+                ++attempts;
+                __atomic_add_fetch(&efault_retries, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (saved == EFAULT && attempts)
+                __atomic_add_fetch(&efault_unresolved, 1, __ATOMIC_RELAXED);
+            errno = saved;
+            return done ? (ssize_t)done : r;
+        }
+        done += (size_t)r;
+        if (r == 0 || done == n || !in_reclaim(buf + done, n - done) || !regular_file(fd))
+            return (ssize_t)done;
+        __atomic_add_fetch(&short_continues, 1, __ATOMIC_RELAXED);
+    }
+}
+
+EXPORT ssize_t read(int fd, void * buf, size_t n) { return rw_transfer(RW_READ, fd, buf, n, 0); }
+EXPORT ssize_t write(int fd, const void * buf, size_t n) { return rw_transfer(RW_WRITE, fd, (char *)buf, n, 0); }
+EXPORT ssize_t pread(int fd, void * buf, size_t n, off_t off) { return rw_transfer(RW_PREAD, fd, buf, n, off); }
+EXPORT ssize_t pread64(int fd, void * buf, size_t n, off_t off) { return rw_transfer(RW_PREAD64, fd, buf, n, off); }
+EXPORT ssize_t pwrite(int fd, const void * buf, size_t n, off_t off) { return rw_transfer(RW_PWRITE, fd, (char *)buf, n, off); }
+EXPORT ssize_t pwrite64(int fd, const void * buf, size_t n, off_t off) { return rw_transfer(RW_PWRITE64, fd, (char *)buf, n, off); }

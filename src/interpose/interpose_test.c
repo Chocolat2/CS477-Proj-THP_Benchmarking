@@ -5,6 +5,7 @@
 # include <pthread.h>
 # include <signal.h>
 # include <stdint.h>
+# include <errno.h>
 # include <stdio.h>
 # include <stdlib.h>
 # include <string.h>
@@ -111,7 +112,19 @@ int main(void)
     unsigned char * x = mmap(NULL, 24 * MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     fill(x, 24 * MiB, 9);
     unsigned char * y = mremap(x, 24 * MiB, 64 * MiB, MREMAP_MAYMOVE);
+    int mremap_errno = errno;
     CHECK(y != MAP_FAILED && verify(y, 24 * MiB, 9) && zero(y + 24 * MiB, 40 * MiB), "mremap grow (eject) keeps contents");
+    if (y == MAP_FAILED)
+        printf("     mremap failed: %s\n", strerror(mremap_errno));
+    else if (!verify(y, 24 * MiB, 9) || !zero(y + 24 * MiB, 40 * MiB))
+    {
+        size_t bad = 0, first = 0, nz = 0;
+        for (size_t i = 0; i < 24 * MiB; i += 512)
+            if (y[i] != (unsigned char)(i / 512 * 31 + 9) && bad++ == 0) first = i;
+        for (size_t i = 24 * MiB; i < 64 * MiB; i += 4096) nz += y[i] != 0;
+        printf("     moved %p -> %p: %zu bad samples (first at +%zu KiB = %u), %zu nonzero pages in the tail\n",
+               (void *)x, (void *)y, bad, first >> 10, y[first], nz);
+    }
     munmap(y, 64 * MiB);
 
     unsigned char * sp = mmap(NULL, 32 * MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

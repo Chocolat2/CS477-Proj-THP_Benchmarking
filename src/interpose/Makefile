@@ -17,15 +17,23 @@ CFLAGS ?= -O2 -g -std=gnu11 -Wall -Wextra
 .PHONY: all test
 all: $(out)/libthp_interpose.so
 
-SRC := thp_interpose.c $(out)/thp_container_kernelfaults.c $(project_root)/src/thp_handler.c
+SRC := thp_interpose.c $(out)/thp_container_kernelfaults.c
+# The handler is compiled on its own with signal() redirected: its SIGSEGV fallback
+# (signal(SIGSEGV, SIG_DFL) for a fault it does not own) must reach the real sigaction, not the
+# interposer's exported signal(), which defers SIGSEGV changes while reclaim sampling is active.
+HANDLER_OBJ := $(out)/thp_handler.o
+
+$(HANDLER_OBJ): $(project_root)/src/thp_handler.c $(project_root)/src/thp_container.h $(project_root)/src/thp_handler.h
+	mkdir -p $(out)
+	$(CC) $(CFLAGS) -fPIC -pthread -I$(project_root)/src -Dsignal=thp_interpose_segv_fallback -Dmadvise=thp_interpose_madvise -c $< -o $@
 
 $(out)/thp_container_kernelfaults.c: $(project_root)/src/thp_container.c gen_container.py
 	mkdir -p $(out)
 	python3 gen_container.py $< $@
 
-$(out)/libthp_interpose.so: $(SRC) $(project_root)/src/thp_container.h $(project_root)/src/thp_handler.h
+$(out)/libthp_interpose.so: $(SRC) $(HANDLER_OBJ) $(project_root)/src/thp_container.h $(project_root)/src/thp_handler.h
 	mkdir -p $(out)
-	$(CC) $(CFLAGS) -fPIC -shared -pthread -Wl,-Bsymbolic-functions -I$(project_root)/src $(SRC) -o $@ -ldl
+	$(CC) $(CFLAGS) -fPIC -shared -pthread -Wl,-Bsymbolic-functions -I$(project_root)/src $(SRC) $(HANDLER_OBJ) -o $@ -ldl
 
 $(out)/interpose_test: interpose_test.c
 	mkdir -p $(out)
