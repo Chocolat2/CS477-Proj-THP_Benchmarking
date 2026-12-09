@@ -177,6 +177,17 @@ fail:
     return -1;
 }
 
+// Load the program from the interposer's constructor, before main(): libbpf allocates (libelf calloc),
+// and a lazy load from the first container creation can run inside the program's allocator while it
+// holds its own lock -- tcmalloc calls mprotect() (-> reservation adoption -> container) with its
+// page-heap lock held, and the calloc then deadlocks on that lock (E8 fleetbench hang).
+void thp_bpf_preload(void)
+{
+    pthread_mutex_lock(&bpf_lock);
+    (void)load_locked();
+    pthread_mutex_unlock(&bpf_lock);
+}
+
 static int register_locked(void * base, size_t length)
 {
     if (!fault_link)

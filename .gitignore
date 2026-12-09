@@ -1,3 +1,5 @@
+thp_study/
+
 # Local configuration, downloaded sources and generated output.
 *.local.json
 /linux/

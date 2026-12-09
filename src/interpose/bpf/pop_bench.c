@@ -1,10 +1,13 @@
 // file: pop_bench.c
 // Population microbenchmark for the interposer backends (no handler code inside: run it plain,
 // under libthp_interpose.so or under libthp_interpose_bpf.so).
-//   pop_bench <MiB> <dense|sparse|random> <threads> [steady_ms]
+//   pop_bench <MiB> <dense|sparse|random> <threads> [steady_ms] [settle_max_ms]
 // Allocates one block with malloc (a container under the interposer), first-touches it with the
 // given pattern from <threads> threads and reports ns per first-touched 4 KiB page; then a random
 // 8-byte read loop for steady_ms (ns/op) and the block's AnonHugePages (smaps).
+// settle_max_ms > 0: before the read loop, poll AnonHugePages every 10 ms until it has not grown for
+// 300 ms (or settle_max_ms passed) and report settle_ms = time until the last growth, i.e. how long the
+// asynchronous promotions (selective / bpf) kept running after population (their collapse latency).
 //   dense : every page, sequential per thread      sparse: 4 pages per 2 MiB region
 //   random: every page, shuffled order
 # define _GNU_SOURCE
@@ -60,13 +63,14 @@ int main(int argc, char ** argv)
 {
     if (argc < 4)
     {
-        fprintf(stderr, "usage: %s <MiB> <dense|sparse|random> <threads> [steady_ms]\n", argv[0]);
+        fprintf(stderr, "usage: %s <MiB> <dense|sparse|random> <threads> [steady_ms] [settle_max_ms]\n", argv[0]);
         return 2;
     }
     size_t mib = strtoul(argv[1], NULL, 10);
     const char * pattern = argv[2];
     threads = strtoul(argv[3], NULL, 10);
     long steady_ms = argc > 4 ? atol(argv[4]) : 1000;
+    long settle_max_ms = argc > 5 ? atol(argv[5]) : 0;
     pages = mib * 256;
     block = malloc(pages * 4096);
     order = malloc(pages * sizeof(*order));
@@ -114,8 +118,25 @@ int main(int argc, char ** argv)
     uint64_t pop = now_ns() - t0;
 
     // Give the promoter a moment (selective / bpf promote asynchronously), then measure.
-    struct timespec pause = { 0, 200 * 1000000L };
-    nanosleep(&pause, NULL);
+    size_t huge_at_pop = anon_huge_kib() / 1024;
+    double settle_ms = 0;
+    if (settle_max_ms > 0)
+    {
+        struct timespec tick = { 0, 10 * 1000000L };
+        uint64_t start = now_ns(), last_growth = start, last = anon_huge_kib();
+        while (now_ns() - last_growth < 300 * 1000000ull && now_ns() - start < (uint64_t)settle_max_ms * 1000000ull)
+        {
+            nanosleep(&tick, NULL);
+            uint64_t h = anon_huge_kib();
+            if (h > last) { last = h; last_growth = now_ns(); }
+        }
+        settle_ms = (double)(last_growth - start) / 1e6;
+    }
+    else
+    {
+        struct timespec pause = { 0, 200 * 1000000L };
+        nanosleep(&pause, NULL);
+    }
     uint64_t x = 0x9E3779B97F4A7C15ull, ops = 0, sum = 0;
     uint64_t end = now_ns() + (uint64_t)steady_ms * 1000000ull;
     t0 = now_ns();
@@ -127,8 +148,8 @@ int main(int argc, char ** argv)
         }
     uint64_t steady = now_ns() - t0;
     printf("pattern=%s MiB=%zu threads=%zu pages=%zu populate_ns_per_page=%.1f steady_ns_per_op=%.2f "
-           "anon_huge_MiB=%zu checksum=%lu\n", pattern, mib, threads, touched, (double)pop / touched,
-           (double)steady / ops, anon_huge_kib() / 1024, (unsigned long)sum);
+           "anon_huge_MiB=%zu checksum=%lu huge_at_pop_MiB=%zu settle_ms=%.0f\n", pattern, mib, threads, touched,
+           (double)pop / touched, (double)steady / ops, anon_huge_kib() / 1024, (unsigned long)sum, huge_at_pop, settle_ms);
     free(block);
     return 0;
 }

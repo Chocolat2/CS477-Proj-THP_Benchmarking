@@ -216,6 +216,7 @@ static const char * policy_name = "selective";
 #ifdef THP_INTERPOSE_BPF
 void thp_bpf_counters(unsigned long long out[6]);
 int thp_bpf_load_errno(void);
+void thp_bpf_preload(void);
 #endif
 static void pool_start(void);
 static size_t min_bytes = 4u << 20, max_containers = 1024, reclaim_min_bytes = 64u << 20, reserve_min_bytes = 64u << 20;
@@ -447,6 +448,10 @@ __attribute__((constructor)) static void interpose_init(void)
         stats_path = strcpy(stats_copy, stats_env);
     pthread_atfork(before_fork, after_fork_parent, after_fork_child);
     ready = real_malloc && real_free && real_mmap && real_munmap;
+#ifdef THP_INTERPOSE_BPF
+    if (ready && !disabled)
+        thp_bpf_preload();    // now, not from the first container: see thp_bpf_preload()
+#endif
     if (ready && !disabled)
     {
         guard--;              // pool threads are created as ordinary threads
