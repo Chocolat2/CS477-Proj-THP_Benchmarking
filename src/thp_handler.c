@@ -26,9 +26,27 @@
 # endif
 
 // [CONFIGURATION] =======================
-size_t THP_DENSITY_THRESHOLD_PAGES = 384;
-size_t THP_RUN_THRESHOLD_PAGES = 256;
+// Defaults from the E13 threshold sweep (thp_study finding 17); 384 / 256 before.
+size_t THP_DENSITY_THRESHOLD_PAGES = 256;
+size_t THP_RUN_THRESHOLD_PAGES = 64;
 size_t THP_COLLAPSE_RETRIES = 3;
+// Burst-aware promotion (E13 prototype). When most consecutive first touches land in different
+// regions (an interleaved fill, e.g. random order), every region fills at the same pace and
+// crosses the density threshold at the same moment, queueing one large collapse burst at the
+// end of population. While the fault stream is interleaved, THP_BURST_EARLY_PERCENT != 0 lowers
+// the density threshold to that percentage, so promotions start during population instead.
+// THP_PROMOTION_CPU >= 0 pins the promotion thread to that CPU. Both are off by default.
+size_t THP_BURST_EARLY_PERCENT = 0;
+long THP_PROMOTION_CPU = -1;
+// A collapse that still fails with EAGAIN after THP_COLLAPSE_RETRIES is put back in the queue
+// up to this many times, with an exponential backoff (1 ms doubling, at most 64 ms), instead of
+// leaving the region at 4 KiB pages. EAGAIN means a transient conflict, e.g. the application
+// faulting or unregistering a neighbouring region concurrently. 0 restores the old behaviour.
+size_t THP_COLLAPSE_REQUEUES = 8;
+# define THP_REQUEUE_BACKOFF_FIRST_NS UINT64_C(1000000)
+# define THP_REQUEUE_BACKOFF_MAX_NS UINT64_C(64000000)
+// First touches per detector window; interleaved means more than half of them switch region.
+# define THP_BURST_WINDOW 64
 size_t THP_RECLAIM_INTERVAL_MS = 100;
 size_t THP_RECLAIM_COLD_EPOCHS = 10;
 size_t THP_RECLAIM_ZERO_THRESHOLD_PAGES = 256;
@@ -43,7 +61,8 @@ size_t THP_RECLAIM_ZERO_THRESHOLD_PAGES = 256;
 struct thp_handler
 {
     struct thp_container * container;
-    size_t * queue;              /* [promotion_thread] one entry per region; a region is queued at most once [promotion_thread] */
+    size_t * queue;              /* [promotion_thread] ring of region_count entries; a region is queued at most once at a time */
+    struct thp_requeue * requeue; /* [promotion_thread] per region: earliest retry time and requeue count */
     size_t queue_head;
     size_t queue_tail;
     pthread_cond_t work_ready;   /* [promotion_thread] */
@@ -63,7 +82,18 @@ struct thp_handler
     int collapsing;              /* promotion thread is inside MADV_HUGEPAGE/MADV_COLLAPSE (container mutex) */
     int reclaim_busy;            /* reclaim pass in progress: promotion waits, avoiding VMA churn during collapse */
     pthread_cond_t reclaim_idle; /* signalled when a reclaim pass ends */
+    size_t burst_last_region;    /* burst detector: region of the previous first touch (container mutex) */
+    size_t burst_faults;         /* burst detector: first touches in the current window */
+    size_t burst_switches;       /* burst detector: region switches in the current window */
+    int burst_interleaved;       /* burst detector: verdict of the last complete window */
     struct thp_handler_stats stats;
+};
+
+// Per-region retry bookkeeping for EAGAIN requeues (container mutex).
+struct thp_requeue
+{
+    uint64_t retry_at_ns;        // CLOCK_MONOTONIC; the region is not collapsed again before this
+    size_t count;                // requeues so far
 };
 
 // [SAMPLING STATE] ======================
@@ -76,6 +106,7 @@ static size_t _shrink_waits = 0;
 
 // [INTERNAL API] (forward declarations) ==
 static uint64_t _elapsed_ns(const struct timespec * start, const struct timespec * end);
+static uint64_t _now_ns(void);
 static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * message);
 static void * _fault_main(void * argument);
 static void * _promotion_main(void * argument);
@@ -93,6 +124,14 @@ static uint64_t _elapsed_ns(const struct timespec * start, const struct timespec
            (uint64_t)end->tv_nsec - (uint64_t)start->tv_nsec;
 }
 
+static uint64_t _now_ns(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
 // Resolve one event, update its bitmap, and unregister before publishing promotion work.
 static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * message)
 {
@@ -107,6 +146,7 @@ static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * m
     size_t offset;
     size_t region_index;
     size_t page_index;
+    size_t density;
     int failure = 0;
     int result;
 
@@ -164,8 +204,29 @@ static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * m
             ++handler->stats.distinct_pages;
     }
 
+    // Burst detector: count region switches over fixed windows of first touches.
+    if (failure == 0)
+    {
+        if (region_index != handler->burst_last_region)
+            ++handler->burst_switches;
+        handler->burst_last_region = region_index;
+        if (++handler->burst_faults == THP_BURST_WINDOW)
+        {
+            handler->burst_interleaved = handler->burst_switches * 2 > THP_BURST_WINDOW;
+            handler->burst_faults = 0;
+            handler->burst_switches = 0;
+        }
+    }
+    density = THP_DENSITY_THRESHOLD_PAGES;
+    if (THP_BURST_EARLY_PERCENT != 0 && handler->burst_interleaved)
+    {
+        density = density * THP_BURST_EARLY_PERCENT / 100;
+        if (density == 0)
+            density = 1;
+    }
+
     // The mutex makes the state transition and queue publication atomic to the worker.
-    if (failure == 0 && (region->touched_count >= THP_DENSITY_THRESHOLD_PAGES ||
+    if (failure == 0 && (region->touched_count >= density ||
                          region->max_contiguous_run >= THP_RUN_THRESHOLD_PAGES))
     {
         region->state = THP_UNREGISTERING;
@@ -188,8 +249,11 @@ static int _handle_fault(struct thp_handler * handler, const struct uffd_msg * m
         }
         if (failure == 0)
         {
+            if (region->touched_count < THP_DENSITY_THRESHOLD_PAGES &&
+                region->max_contiguous_run < THP_RUN_THRESHOLD_PAGES)
+                ++handler->stats.early_promotions;
             region->state = THP_QUEUED_FOR_COLLAPSE;
-            handler->queue[handler->queue_tail] = region_index;
+            handler->queue[handler->queue_tail % container->region_count] = region_index;
             ++handler->queue_tail;
             pthread_cond_signal(&handler->work_ready);
         }
@@ -263,10 +327,33 @@ static void * _promotion_main(void * argument)
     void * address;
     size_t index;
     size_t retries;
+    size_t slot;
+    size_t pick;
+    size_t capacity = container->region_count;
     uint64_t elapsed;
+    uint64_t now;
+    uint64_t earliest;
+    uint64_t backoff;
+    struct timespec deadline;
     int failure;
     int result;
     int clock_failure;
+    cpu_set_t cpus;
+
+    // Optional: keep collapse work off the application's CPU (burst prototype).
+    if (THP_PROMOTION_CPU >= 0)
+    {
+        CPU_ZERO(&cpus);
+        CPU_SET((int)THP_PROMOTION_CPU, &cpus);
+        result = pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
+        if (result != 0)
+        {
+            pthread_mutex_lock(&container->mutex);
+            if (handler->stats.runtime_errno == 0)
+                handler->stats.runtime_errno = result;
+            pthread_mutex_unlock(&container->mutex);
+        }
+    }
 
     for (;;)
     {
@@ -281,7 +368,41 @@ static void * _promotion_main(void * argument)
         // mprotect sampling splits VMAs, which makes a concurrent MADV_COLLAPSE fail with EAGAIN.
         while (handler->reclaim_busy)
             pthread_cond_wait(&handler->reclaim_idle, &container->mutex);
-        index = handler->queue[handler->queue_head];
+        // Take the oldest entry whose backoff has expired (all of them while stopping).
+        now = _now_ns();
+        pick = handler->queue_tail;
+        earliest = UINT64_MAX;
+        for (slot = handler->queue_head; slot != handler->queue_tail; ++slot)
+        {
+            index = handler->queue[slot % capacity];
+            if (handler->worker_stop || handler->requeue[index].retry_at_ns <= now)
+            {
+                pick = slot;
+                break;
+            }
+            if (handler->requeue[index].retry_at_ns < earliest)
+                earliest = handler->requeue[index].retry_at_ns;
+        }
+        if (pick == handler->queue_tail)
+        {
+            // Every queued region is backing off: sleep until the first is due or new work arrives.
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            backoff = earliest - now;
+            deadline.tv_sec += (time_t)(backoff / UINT64_C(1000000000));
+            deadline.tv_nsec += (long)(backoff % UINT64_C(1000000000));
+            if (deadline.tv_nsec >= 1000000000L)
+            {
+                ++deadline.tv_sec;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&handler->work_ready, &container->mutex, &deadline);
+            pthread_mutex_unlock(&container->mutex);
+            continue;
+        }
+        // Remove the picked entry; entries before it keep their order.
+        index = handler->queue[pick % capacity];
+        for (slot = pick; slot != handler->queue_head; --slot)
+            handler->queue[slot % capacity] = handler->queue[(slot - 1) % capacity];
         ++handler->queue_head;
         region = &container->regions[index];
         region->state = THP_COLLAPSING;
@@ -323,6 +444,22 @@ static void * _promotion_main(void * argument)
         // Selected regions remain eligible for background THP promotion after failure.
         // Observe real THP coverage separately; this state records the explicit syscall.
         pthread_mutex_lock(&container->mutex);
+        if (failure == EAGAIN && !handler->worker_stop && handler->requeue[index].count < THP_COLLAPSE_REQUEUES)
+        {
+            // Transient conflict: try again later instead of giving up on the region.
+            backoff = THP_REQUEUE_BACKOFF_FIRST_NS << handler->requeue[index].count;
+            if (backoff > THP_REQUEUE_BACKOFF_MAX_NS)
+                backoff = THP_REQUEUE_BACKOFF_MAX_NS;
+            ++handler->requeue[index].count;
+            handler->requeue[index].retry_at_ns = _now_ns() + backoff;
+            region->state = THP_QUEUED_FOR_COLLAPSE;
+            handler->queue[handler->queue_tail % capacity] = index;
+            ++handler->queue_tail;
+            ++handler->stats.requeued_collapses;
+            handler->collapsing = 0;
+            pthread_mutex_unlock(&container->mutex);
+            continue;
+        }
         region->collapse_result = result;
         region->collapse_errno = failure;
         region->state = failure == 0 ? THP_PROMOTED : THP_COLLAPSE_FAILED;
@@ -451,6 +588,7 @@ static size_t _shrink(struct thp_container * container, size_t index, int * fail
     size_t page;
     size_t word;
     size_t run;
+    size_t longest;
     const uint64_t * values;
     unsigned char * zero_map;
     int expected = THP_GUARD_NONE;
@@ -486,7 +624,18 @@ static size_t _shrink(struct thp_container * container, size_t index, int * fail
             ++zero;
         }
     }
-    if (zero >= THP_RECLAIM_ZERO_THRESHOLD_PAGES)
+    // Shrink only a region that would no longer be promoted: otherwise reclaim undoes promotions
+    // the policy just made (with 256 / 64, a region promoted by its run can be 7/8 zero).
+    // A zero threshold means that trigger is disabled (sweep builds), so it never keeps a region.
+    for (page = 0, run = 0, longest = 0; page < pages; ++page)
+    {
+        run = zero_map[page] ? 0 : run + 1;
+        if (run > longest)
+            longest = run;
+    }
+    if (zero >= THP_RECLAIM_ZERO_THRESHOLD_PAGES &&
+        (THP_DENSITY_THRESHOLD_PAGES == 0 || pages - zero < THP_DENSITY_THRESHOLD_PAGES) &&
+        (THP_RUN_THRESHOLD_PAGES == 0 || longest < THP_RUN_THRESHOLD_PAGES))
     {
         // Coalesce runs of zero pages into one madvise each.
         for (page = 0; page < pages && *failure == 0; page += run)
@@ -766,9 +915,10 @@ int thp_handler_start(struct thp_handler ** output, struct thp_container * conta
         return -1;
     }
 
-    // The queue is bounded by region count because no region can be queued twice.
+    // The queue is bounded by region count because no region can be queued twice at a time.
     handler->queue = calloc(container->region_count, sizeof(*handler->queue));
-    failure = handler->queue == NULL ? ENOMEM : 0;
+    handler->requeue = calloc(container->region_count, sizeof(*handler->requeue));
+    failure = handler->queue == NULL || handler->requeue == NULL ? ENOMEM : 0;
     if (failure == 0)
     {
         handler->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -957,6 +1107,7 @@ int thp_handler_destroy(struct thp_handler ** owner)
     if (handler->reclaim_cond_ready)
         pthread_cond_destroy(&handler->reclaim_wake);
     free(handler->queue);
+    free(handler->requeue);
     pthread_mutex_lock(&handler->container->mutex);
     handler->container->handler_attached = 0;
     pthread_mutex_unlock(&handler->container->mutex);

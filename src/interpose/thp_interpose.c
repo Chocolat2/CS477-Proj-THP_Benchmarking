@@ -59,7 +59,7 @@
 //   THP_INTERPOSE_MIN_BYTES         smallest request routed to a container (4194304)
 //   THP_INTERPOSE_MAX_CONTAINERS    live-container cap; beyond it requests pass through (1024)
 //   THP_INTERPOSE_RECLAIM_MIN_BYTES smallest container given selective_reclaim (67108864)
-//   THP_DENSITY_THRESHOLD_PAGES / THP_RUN_THRESHOLD_PAGES / THP_COLLAPSE_RETRIES (384 / 256 / 1)
+//   THP_DENSITY_THRESHOLD_PAGES / THP_RUN_THRESHOLD_PAGES / THP_COLLAPSE_RETRIES (256 / 64 / 1; 384 / 256 before E13)
 //   THP_RECLAIM_INTERVAL_MS / THP_RECLAIM_COLD_EPOCHS / THP_RECLAIM_ZERO_THRESHOLD_PAGES (100 / 10 / 256, the handler defaults)
 //   THP_INTERPOSE_RESERVE_MIN_BYTES smallest PROT_NONE reservation adopted on mprotect (67108864; 0 = never)
 //   THP_INTERPOSE_COLLAPSE_BACKOFF_US pause after a MADV_COLLAPSE EAGAIN, before the retry (1000; 0 = none)
@@ -434,8 +434,8 @@ __attribute__((constructor)) static void interpose_init(void)
     max_containers = env_size("THP_INTERPOSE_MAX_CONTAINERS", max_containers);
     reclaim_min_bytes = env_size("THP_INTERPOSE_RECLAIM_MIN_BYTES", reclaim_min_bytes);
     reserve_min_bytes = env_size("THP_INTERPOSE_RESERVE_MIN_BYTES", reserve_min_bytes);
-    THP_DENSITY_THRESHOLD_PAGES = env_size("THP_DENSITY_THRESHOLD_PAGES", 384);
-    THP_RUN_THRESHOLD_PAGES = env_size("THP_RUN_THRESHOLD_PAGES", 256);
+    THP_DENSITY_THRESHOLD_PAGES = env_size("THP_DENSITY_THRESHOLD_PAGES", 256);
+    THP_RUN_THRESHOLD_PAGES = env_size("THP_RUN_THRESHOLD_PAGES", 64);
     THP_COLLAPSE_RETRIES = env_size("THP_COLLAPSE_RETRIES", 1);
     collapse_backoff_us = env_size("THP_INTERPOSE_COLLAPSE_BACKOFF_US", collapse_backoff_us);
     THP_RECLAIM_INTERVAL_MS = env_size("THP_RECLAIM_INTERVAL_MS", 100);

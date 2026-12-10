@@ -13,6 +13,12 @@
 extern size_t THP_DENSITY_THRESHOLD_PAGES;
 extern size_t THP_RUN_THRESHOLD_PAGES;
 extern size_t THP_COLLAPSE_RETRIES;
+// Burst-aware promotion prototype (E13): early density percentage while the fault stream is
+// interleaved (0 = off), and the CPU for the promotion thread (-1 = inherit).
+extern size_t THP_BURST_EARLY_PERCENT;
+extern long THP_PROMOTION_CPU;
+// EAGAIN collapses are requeued with backoff up to this many times (0 = give up after the retries).
+extern size_t THP_COLLAPSE_REQUEUES;
 // selective_reclaim only: sampling epoch length, idle epochs before MADV_PAGEOUT,
 // and the number of all-zero subpages (>=) that makes a promoted region shrink.
 extern size_t THP_RECLAIM_INTERVAL_MS;
@@ -38,6 +44,8 @@ struct thp_handler_stats
     size_t sampling_faults;    // SIGSEGV hits that marked a sampled region hot
     size_t shrink_waits;       // writers that waited for a zero-subpage shrink
     size_t zero_scans;         // promoted regions scanned for all-zero subpages
+    size_t early_promotions;   // burst prototype: regions queued below the normal thresholds
+    size_t requeued_collapses; // collapses put back in the queue after EAGAIN (with backoff)
     size_t shrunk_regions;     // regions whose zero subpages were released
     size_t shrunk_pages;       // all-zero subpages released (MADV_DONTNEED)
     size_t demoted_regions;    // demotions: cold regions paged out (MADV_PAGEOUT), counted per event

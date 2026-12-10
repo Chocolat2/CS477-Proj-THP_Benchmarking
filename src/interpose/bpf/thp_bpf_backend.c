@@ -43,8 +43,8 @@ int thp_interpose_madvise(void * address, size_t length, int advice);   // thp_i
 // Configuration globals of thp_container.c / thp_handler.c (the interposer sets them from env).
 size_t THP_BASE_PAGE_BYTES = 4096UL;
 size_t THP_REGION_BYTES = 2097152UL;
-size_t THP_DENSITY_THRESHOLD_PAGES = 384;
-size_t THP_RUN_THRESHOLD_PAGES = 256;
+size_t THP_DENSITY_THRESHOLD_PAGES = 256;
+size_t THP_RUN_THRESHOLD_PAGES = 64;
 size_t THP_COLLAPSE_RETRIES = 3;
 size_t THP_RECLAIM_INTERVAL_MS = 100;
 size_t THP_RECLAIM_COLD_EPOCHS = 10;

@@ -23,8 +23,8 @@ char _license[] SEC("license") = "GPL";
 #define WORDS 8
 
 // Set by user space before load (THP_DENSITY_THRESHOLD_PAGES / THP_RUN_THRESHOLD_PAGES).
-const volatile __u32 density_threshold = 384;
-const volatile __u32 run_threshold = 256;
+const volatile __u32 density_threshold = 256;
+const volatile __u32 run_threshold = 64;
 
 struct thp_bpf_region
 {
