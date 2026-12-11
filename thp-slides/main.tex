@@ -1,0 +1,286 @@
+\PassOptionsToPackage{table}{xcolor}
+\documentclass[aspectratio=169,10pt]{beamer}
+\usepackage[utf8]{inputenc}
+\usepackage{booktabs,tikz,graphicx,xcolor}
+
+% ---------- palette ----------
+\definecolor{navy}{HTML}{0B2A3A}
+\definecolor{teal}{HTML}{1F7A8C}
+\definecolor{amber}{HTML}{F2A33A}
+\definecolor{good}{HTML}{2E8B57}
+\definecolor{bad}{HTML}{C8553D}
+\definecolor{mist}{HTML}{8FB8C4}
+\definecolor{card}{HTML}{EEF2F5}
+\definecolor{ink}{HTML}{14222B}
+\definecolor{muted}{HTML}{5B6B76}
+
+% ---------- theme ----------
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{frametitle}{fg=navy}
+\setbeamerfont{frametitle}{series=\bfseries,size=\Large}
+\setbeamercolor{itemize item}{fg=teal}
+\setbeamercolor{itemize subitem}{fg=teal}
+\setbeamertemplate{itemize item}[circle]
+\setbeamertemplate{frametitle}{\vspace{0.1em}\insertframetitle\par\vspace{-0.2em}}
+\addtobeamertemplate{itemize/enumerate body begin}{\footnotesize\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}}{}
+\setbeamertemplate{footline}{%
+  \hfill{\scriptsize\color{muted}CS-477 Advanced OS \,$\cdot$\, THP study \,$\cdot$\, \insertframenumber}\hspace{1.2em}\vspace{0.8em}}
+\setlength{\leftmargini}{1.1em}
+
+% ---------- helpers ----------
+\newcommand{\code}[1]{{\texttt{#1}}}
+\newcommand{\cp}[1]{{\scriptsize\itshape\color{muted}#1}}
+% \stat{colour}{big text}{label}  (fills the current column width)
+\newcommand{\stat}[3]{%
+  \begin{tikzpicture}
+    \node[fill=card,rounded corners=5pt,inner sep=7pt,text width=\dimexpr\linewidth-14pt\relax,align=left]
+      {{\Large\bfseries\color{#1}#2}\\[1pt]{\small #3}};
+  \end{tikzpicture}\par\vspace{3pt}}
+\newcommand{\darkstat}[3]{%
+  \begin{tikzpicture}
+    \node[fill=navy!85!white,rounded corners=5pt,inner sep=7pt,text width=\dimexpr\linewidth-14pt\relax,align=left,text=white]
+      {{\Large\bfseries\color{#1}#2}\\[1pt]{\small #3}};
+  \end{tikzpicture}\par\vspace{3pt}}
+\newcommand{\G}[1]{\textcolor{good}{\textbf{#1}}}
+\newcommand{\R}[1]{\textcolor{bad}{\textbf{#1}}}
+\newcommand{\hd}[1]{\textcolor{white}{\textbf{#1}}}
+
+\title{Transparent huge pages:\\what the benchmarks say}
+\subtitle{CS-477 Advanced Operating Systems \,$\cdot$\, EPFL \,$\cdot$\, advos-project THP study (E1--E11)}
+\date{}
+
+\begin{document}
+
+% ---------- 1. title (dark) ----------
+{\setbeamercolor{background canvas}{bg=navy}
+\setbeamercolor{normal text}{fg=white}
+\setbeamertemplate{footline}{}
+\begin{frame}[plain]
+  \vspace{2.2cm}
+  {\color{white}\Huge\bfseries Transparent huge pages:\\what the benchmarks say\par}
+  \vspace{0.6cm}
+  {\color{mist}\large CS-477 Advanced Operating Systems \,$\cdot$\, EPFL\\
+  Results of the advos-project THP study (E1--E11)\par}
+\end{frame}}
+
+% ---------- 2. method ----------
+\begin{frame}{Eleven experiments, one knob at a time}
+  \begin{columns}[T]
+    \begin{column}{0.31\textwidth}\stat{teal}{E1--E7}{Own C kernels (matrix, chase, hash, allocation), Linux 6.8}\end{column}
+    \begin{column}{0.31\textwidth}\stat{teal}{E6}{GUPS, GAPBS, Redis, Fleetbench, GraphSAGE, unmodified}\end{column}
+    \begin{column}{0.31\textwidth}\stat{teal}{E8--E11}{\code{bpf\_fault}, no-rule, allocator, threads (Linux 6.17)}\end{column}
+  \end{columns}
+  \small
+  \begin{itemize}
+    \item E1 policy $\times$ pattern $\times$ defrag $\times$ \code{use\_zero\_page} \,$\cdot$\, E2 working-set size \,$\cdot$\, E3 khugepaged knobs \,$\cdot$\, E4 mTHP sizes
+    \item E5 fragmented memory \,$\cdot$\, E7 reclaim of unused huge pages \,$\cdot$\, E8 handler in the kernel \,$\cdot$\, E9 handler without its density rule
+    \item E10 glibc vs TCMalloc \,$\cdot$\, E11 1--8 threads
+    \item Patterns on 512\,MiB: \emph{dense} (all pages), \emph{random} (all, shuffled), \emph{sparse} (4 pages per 2\,MiB), \emph{phase} (fill, then reuse 4 per region)
+    \item Host: Xeon Platinum 8276L, 16 vCPU, 31\,GiB. 4,363 kernel samples plus 800+ external runs, all successful; medians of 5 (3 for external). E8--E11 are compared only with each other
+  \end{itemize}
+\end{frame}
+
+% ---------- 3. E1 ----------
+\begin{frame}{\texorpdfstring{\code{always}}{always}: wins on dense data, losses on sparse}
+  \begin{columns}[T]
+    \begin{column}{0.66\textwidth}
+      \includegraphics[width=\linewidth]{plots/E1_steady_per_op_by_policy.png}\\
+      \cp{E1: steady-state time per operation (median of 5, whiskers min--max)}
+      \small
+      \begin{itemize}
+        \item Sequential matrix gains only 7--13\%: the prefetcher already hides translation cost. Filling memory is 36--48\% cheaper (one fault per 2\,MiB instead of 512).
+        \item \code{use\_zero\_page=1} breaks read-before-write code (hash 1.4--1.7$\times$ slower) but makes sparse data 25$\times$ faster.
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.31\textwidth}
+      \stat{good}{$-$31 to $-$43\%}{steady time, chase and hash (dTLB misses 11\% $\to$ 2.9\%)}
+      \stat{bad}{88$\times$}{RSS on sparse chase (5.8 $\to$ 514\,MiB)}
+      \stat{bad}{60$\times$}{sparse chase total time (3.3 $\to$ 199\,ms)}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- 4. E2 ----------
+\begin{frame}{The gain shrinks but survives at 2\,GiB}
+  \begin{columns}[T]
+    \begin{column}{0.58\textwidth}
+      \includegraphics[width=\linewidth,height=0.62\textheight,keepaspectratio]{plots/E2_scaling_steady.png}\\
+      \cp{E2: steady-state time vs working set (32\,MiB to 2\,GiB)}
+    \end{column}
+    \begin{column}{0.38\textwidth}
+      \small
+      \footnotesize\setlength{\tabcolsep}{3pt}
+      \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \rowcolor{navy}\hd{chase, dense} & \hd{disabled} & \hd{always} & \hd{gain}\\
+        \midrule
+        32\,MiB  & 55.2\,ns  & 31.5\,ns  & \G{$-$43\%}\\
+        128\,MiB & 99.7\,ns  & 82.7\,ns  & \G{$-$17\%}\\
+        512\,MiB & 111.0\,ns & 96.2\,ns  & \G{$-$13\%}\\
+        2\,GiB   & 120.5\,ns & 102.8\,ns & \G{$-$15\%}\\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{0.8em}
+      Even an idle host can fail huge-page allocations: one 2\,GiB run saw 723 fallbacks to 4\,KiB pages while another process held 23\,GiB. A policy must expect this.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- 5. E5 ----------
+\begin{frame}{Fragmentation: \texorpdfstring{\code{defrag}}{defrag} decides if huge pages exist}
+  \begin{columns}[T]
+    \begin{column}{0.56\textwidth}
+      \includegraphics[width=\linewidth,height=0.66\textheight,keepaspectratio]{plots/E5_defrag_fragmented.png}\\
+      \cp{E5: defrag modes on clean vs fragmented memory (2\,GiB, background compaction off)}
+    \end{column}
+    \begin{column}{0.40\textwidth}
+      \begin{itemize}
+        \item Clean memory: all five defrag modes within $\pm$5\%.
+        \item \code{always}, \code{madvise}, \code{defer+madvise}: $\sim$95\% coverage and the full gain, but $\sim$1,100 compaction stalls (filling 70--90\% costlier).
+        \item \code{defer}, \code{never}: $\le$1\% coverage; chase $\cdot$ random is 29\% slower (139 vs 108\,ns).
+        \item Fragmentation is synthetic and fully movable; real machines may compact less well.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- 6. E3 / E4 ----------
+\begin{frame}{khugepaged is slow; mTHP barely helps on x86}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \includegraphics[width=\linewidth,height=0.40\textheight,keepaspectratio]{plots/E3_khugepaged_knobs.png}\\
+      \cp{E3: khugepaged scan settings and \code{max\_ptes\_none}}
+      \small
+      \begin{itemize}
+        \item Default settings (10\,s / 4096 pages) merge nothing in 3\,s; at 100\,ms / 65536 the full 512\,MiB merges.
+        \item \code{max\_ptes\_none} $\le$ 256 keeps sparse RSS at 5.8\,MiB (vs 514) while dense regions still merge: the density threshold the policy needs.
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \includegraphics[width=\linewidth,height=0.40\textheight,keepaspectratio]{plots/E4_mthp_sizes.png}\\
+      \cp{E4: each mTHP size from 16\,KiB to 2\,MiB}
+      \small
+      \begin{itemize}
+        \item Sizes below 2\,MiB mainly make faults cheaper (2.1 $\to$ 1.3\,$\mu$s per page); steady state only drops at 2\,MiB (95\,ns/op).
+        \item Sparse RSS grows with page size (5.8 $\to$ 514\,MiB). Worth repeating on ARM.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- 7. E7 ----------
+\begin{frame}{\texorpdfstring{\code{selective\_reclaim}}{selective\_reclaim} gives unused huge pages back}
+  \begin{columns}[T]
+    \begin{column}{0.62\textwidth}
+      \includegraphics[width=\linewidth,height=0.52\textheight,keepaspectratio]{plots/E7_reclaim_main.png}\\
+      \cp{E7: memory use and steady-state time with and without reclaim}
+    \end{column}
+    \begin{column}{0.34\textwidth}
+      \stat{good}{$-$99\%}{RSS on phase (515 $\to$ 5\,MiB, needs swap)}
+      \stat{good}{$-$50\%}{RSS on partial (515 $\to$ 259\,MiB, no swap)}
+      \stat{amber}{+1--16\%}{steady-state time on those patterns}
+    \end{column}
+  \end{columns}
+  \small
+  \begin{itemize}
+    \item Cold threshold of 100--300\,ms costs 20--30\% on dense data; 1\,s brings it within 3\%.
+    \item Detecting accesses from user space makes \code{read()} into protected regions fail; DAMON in the kernel is the suggested fix.
+  \end{itemize}
+\end{frame}
+
+% ---------- 8. external ----------
+\begin{frame}{Real programs: the handler's cost dominates}
+  \begin{columns}[T]
+    \begin{column}{0.46\textwidth}
+      \footnotesize
+      \begin{tabular}{@{}lrr@{}}
+        \toprule
+        \rowcolor{navy}\hd{E6, clean, vs \code{never}} & \hd{always} & \hd{selective}\\
+        \midrule
+        GUPS rate (higher better) & \G{1.44$\times$} & \G{1.62$\times$}\\
+        GAPBS PageRank time       & \G{0.65} & \G{0.72}\\
+        GAPBS BFS time            & \G{0.93} & \R{3.18}\\
+        GraphSAGE, quotes         & \G{0.69} & \R{8.4}\\
+        GraphSAGE, algorithmic    & 0.99 & \R{29}\\
+        Redis fork time           & \G{0.17} & \G{0.18}\\
+        Redis LPUSH p99           & \R{1.90} & \R{2.63}\\
+        \bottomrule
+      \end{tabular}\\[2pt]
+      \cp{Time ratios: lower is better. Median of 3 runs.}
+    \end{column}
+    \begin{column}{0.50\textwidth}
+      \small
+      \begin{itemize}
+        \item Redis: fork is 6$\times$ faster (37 $\to$ 6.2\,ms), but LPUSH p99 nearly doubles from copy-on-write of 2\,MiB pages.
+        \item Fragmented memory: \code{madvise} + opt-in keeps GUPS at 1.30$\times$; \code{always} drops to 1.01$\times$ and GraphSAGE becomes 57\% slower than \code{never}.
+        \item The \code{userfaultfd} round trip makes allocation-heavy programs 8--36$\times$ slower and does not scale with threads.
+        \item In-kernel \code{bpf\_fault}: BFS 2.03$\times$ $\to$ 1.19$\times$, GraphSAGE 18$\times$ $\to$ 5.9$\times$. Still never beats \code{madvise} + opt-in.
+        \item Allocator: glibc gets no huge pages from small allocations even with \code{always}; TCMalloc does (fill $-$37--43\%).
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- 9. verdict (dark) ----------
+{\setbeamercolor{background canvas}{bg=navy}
+\setbeamercolor{normal text}{fg=white}
+\setbeamercolor{frametitle}{fg=white}
+\setbeamercolor{itemize item}{fg=amber}
+\setbeamercolor{enumerate body}{fg=white}\setbeamercolor{enumerate item}{fg=amber}\setbeamercolor{itemize body}{fg=white}
+\setbeamertemplate{footline}{\hfill{\scriptsize\color{mist}CS-477 Advanced OS \,$\cdot$\, THP study \,$\cdot$\, \insertframenumber}\hspace{1.2em}\vspace{0.8em}}
+\begin{frame}{Goal check and takeaways}\color{white}\setbeamercolor{enumerate body}{fg=white}\setbeamercolor{item projected}{fg=white,bg=amber}
+  \begin{columns}[T]
+    \begin{column}{0.46\textwidth}
+      {\color{amber}\bfseries Goal: within 5\% of \code{always}, with fewer huge pages (E1)}\\[4pt]
+      \darkstat{good}{Met}{Sparse: 0 huge pages, faster than \code{always}}
+      \darkstat{mist}{Same}{Dense: equals \code{always}, saves nothing}
+      \darkstat{amber}{Missed}{Random, phase: promotion lags $\sim$0.6\,s behind filling}
+      {\footnotesize End to end, only 3 of 12 cases are within 5\%.}
+    \end{column}
+    \begin{column}{0.50\textwidth}
+      {\color{amber}\bfseries Takeaways for the policy}
+      \begin{enumerate}\usebeamercolor[fg]{enumerate body}\setlength{\itemsep}{4pt}\normalsize
+        \setbeamercolor{enumerate item}{fg=amber}
+        \item Request huge pages per region, not system-wide
+        \item Promote by density (touched $\ge$ 50\% of a region)
+        \item Handle faults in the kernel; parallelise promotion
+        \item Treat random access, \code{fork()} and the allocator specially
+        \item Reclaim zero-filled parts; page out cold data with swap
+        \item Keep 2\,MiB as the main size on x86
+      \end{enumerate}
+    \end{column}
+  \end{columns}
+  \vfill
+  {\scriptsize\itshape\color{mist}Caveats: one host, 3 repetitions for external runs, several explanations are hypotheses.}
+\end{frame}}
+
+
+\begin{frame}{Starting by building a userfaultd handler}
+  
+\end{frame}
+
+\begin{frame}{Testing it without policy}
+\end{frame}
+
+\begin{frame}{But with which benchmark ?}
+\end{frame}
+
+\begin{frame}{Seing slow, but for some cases interesting results}
+\end{frame}
+
+\begin{frame}{Building the policy}
+\end{frame}
+
+\begin{frame}{How to make it faster -> BPF handler}
+\end{frame}
+
+\begin{frame}{What about tcmalloc/new kernel release?}
+\end{frame}
+
+\begin{frame}{Conclusion}
+\end{frame}
+
+\end{document}
