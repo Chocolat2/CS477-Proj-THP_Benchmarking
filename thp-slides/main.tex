@@ -189,15 +189,15 @@
 \begin{frame}{3. But with which benchmark?}
   \vspace{0.3em}
   \begin{columns}[T]
-    \begin{column}{0.31\textwidth}\bench{teal}{Redis}{in-memory key-value server}{Random keys over a big heap, and \code{fork()} for snapshots: huge pages speed up the fork but make copy-on-write copy 2\,MiB.}\end{column}
-    \begin{column}{0.31\textwidth}\bench{teal}{Fleetbench}{Google's ``datacenter tax'' code}{Many small objects through TCMalloc, an allocator that already manages huge pages. A few \% matters at fleet scale.}\end{column}
-    \begin{column}{0.31\textwidth}\bench{teal}{GraphBench}{graph neural networks (GraphSAGE)}{Large graph tensors read in irregular order, plus many short-lived allocations: both kinds of region in one process.}\end{column}
+    \begin{column}{0.31\textwidth}\bench{navy}{Our C kernels}{matrix, pointer chase, hash}{We choose the pattern: dense, sparse, random, phase-changing.}\end{column}
+    \begin{column}{0.31\textwidth}\bench{teal}{Redis}{in-memory key-value server}{Random keys and \code{fork()} snapshots: huge pages speed up the fork, but each copy-on-write copies 2\,MiB.}\end{column}
+    \begin{column}{0.31\textwidth}\bench{teal}{Fleetbench}{Google's ``datacenter tax'' code}{Small objects through TCMalloc, which already manages huge pages.}\end{column}
   \end{columns}
   \vspace{6pt}
   \begin{columns}[T]
+    \begin{column}{0.31\textwidth}\bench{teal}{GraphBench}{graph neural networks}{Big graph tensors read in irregular order, plus many short-lived allocations.}\end{column}
     \begin{column}{0.31\textwidth}\bench{muted}{GAPBS}{reference: graph algorithms}{Same access as GraphBench without Python; the graph size is one parameter.}\end{column}
     \begin{column}{0.31\textwidth}\bench{muted}{GUPS}{reference: random table updates}{Almost every access misses the TLB: the largest gain huge pages can give.}\end{column}
-    \begin{column}{0.31\textwidth}\bench{navy}{Our C kernels}{matrix, pointer chase, hash}{We choose the pattern: dense, sparse, random, phase-changing.}\end{column}
   \end{columns}
 \end{frame}
 
@@ -239,23 +239,20 @@
   \begin{tikzpicture}[
       stp/.style={fill=card,rounded corners=4pt,inner sep=4pt,text width=2.12cm,align=left,font=\scriptsize,minimum height=2.0cm},
       arr/.style={-latex,thick,teal}]
-    \node[stp] (k) {{\color{teal}\bfseries\large 1}\enspace\textbf{Patched kernel}\\Linux 6.17 fork, \code{BPF\_FAULT} + BTF, boot it once with \code{grub-reboot}};
-    \node[stp,right=0.28cm of k] (v) {{\color{teal}\bfseries\large 2}\enspace\textbf{Test in a VM}\\\code{virtme-ng}; a second kernel build to boot at all};
-    \node[stp,right=0.28cm of v] (t) {{\color{teal}\bfseries\large 3}\enspace\textbf{Toolchain}\\\code{libbpf} and \code{bpftool} from the kernel tree};
-    \node[stp,right=0.28cm of t] (ve) {{\color{teal}\bfseries\large 4}\enspace\textbf{Verifier}\\rejected twice: lost a bound, then over 1M instructions};
-    \node[stp,right=0.28cm of ve] (u) {{\color{teal}\bfseries\large 5}\enspace\textbf{Run as a user}\\ambient \code{CAP\_BPF} keeps \code{LD\_PRELOAD} working};
-    \draw[arr] (k) -- (v); \draw[arr] (v) -- (t); \draw[arr] (t) -- (ve); \draw[arr] (ve) -- (u);
+    \node[stp] (k) {{\color{teal}\bfseries\large 1}\enspace\textbf{Patched kernel}\\Build Linux 6.17 with the \code{bpf\_fault} fork};
+    \node[stp,right=0.28cm of k] (t) {{\color{teal}\bfseries\large 2}\enspace\textbf{Toolchain}\\\code{libbpf} and \code{bpftool} from the kernel tree};
+    \node[stp,right=0.28cm of t] (ve) {{\color{teal}\bfseries\large 3}\enspace\textbf{Verifier}\\Adapt the \code{userfaultfd} handler, check it with the BPF verifier};
+    \node[stp,right=0.28cm of ve] (v) {{\color{teal}\bfseries\large 4}\enspace\textbf{Test in QEMU}\\Verify the kernel and the BPF program inside QEMU};
+    \node[stp,right=0.28cm of v] (u) {{\color{teal}\bfseries\large 5}\enspace\textbf{Run as a user}\\Add \code{CAP\_BPF} rights to processes to make it work};
+    \draw[arr] (k) -- (t); \draw[arr] (t) -- (ve); \draw[arr] (ve) -- (v); \draw[arr] (v) -- (u);
   \end{tikzpicture}\\[10pt]
   \raggedright
   \begin{columns}[T]
     \begin{column}{0.42\textwidth}
       \input{charts/bpf_precheck.tex}
     \end{column}
-    \begin{column}{0.27\textwidth}
-      \stat{amber}{Counts only}{BPF cannot map a 2\,MiB page}
-    \end{column}
-    \begin{column}{0.27\textwidth}
-      \stat{bad}{3 bugs to fix}{on 6.17, incl.\ a TCMalloc deadlock}
+    \begin{column}{0.54\textwidth}
+      \stat{amber}{Counts only}{BPF maps 4\,KiB pages; the 2\,MiB collapse stays in user space, using \code{MADV\_COLLAPSE} like the \code{userfaultfd} handler}
     \end{column}
   \end{columns}
 \end{frame}
