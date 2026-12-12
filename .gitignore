@@ -43,3 +43,10 @@ compile_commands.json
 *~
 *.swp
 .DS_Store
+thp-slides/main.aux
+thp-slides/main.fdb_latexmk
+thp-slides/main.fls
+thp-slides/main.log
+thp-slides/main.nav
+thp-slides/main.snm
+thp-slides/main.toc
